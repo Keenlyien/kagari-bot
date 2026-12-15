@@ -1,0 +1,598 @@
+import asyncio
+import itertools
+
+import aiohttp
+import pytest
+from graphql import Visitor, parse, visit
+from graphql.language import EnumValueNode, ListValueNode
+
+from kagari import anilist
+from kagari.anilist import (
+    AniListError,
+    AniListNotFound,
+    AniListRateLimited,
+    AniListUnavailable,
+    RateBudget,
+    TTLCache,
+    build_discover_query,
+)
+from tests import anilist_schema as schema
+from tests.conftest import FakeClock, FakeResponse, make_client, make_media
+
+
+def ok(data=None):
+    return lambda q, v: data if data is not None else {"Media": make_media()}
+
+
+# ---------------------------------------------------------------- queries
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        anilist.Q_MEDIA_BY_SEARCH,
+        anilist.Q_MEDIA_BY_ID,
+        anilist.Q_AUTOCOMPLETE,
+        anilist.Q_AIRING,
+        anilist.Q_SEASON,
+        anilist.Q_CHARACTER_SEARCH,
+        anilist.Q_CHARACTER_BY_ID,
+        anilist.Q_RELATIONS,
+        anilist.Q_CATALOG,
+        anilist.Q_POPULAR,
+        *[
+            build_discover_query(genre=g, min_score=s, max_episodes=e)
+            for g, s, e in itertools.product([False, True], repeat=3)
+        ],
+    ],
+)
+def test_every_query_is_valid_graphql(query):
+    parse(query)  # raises GraphQLSyntaxError if the text is malformed
+    if "...MediaFields" in query:
+        assert "fragment MediaFields on Media" in query
+
+
+def test_discover_query_only_declares_filters_in_use():
+    bare = build_discover_query(genre=False, min_score=False, max_episodes=False)
+    assert "$genre" not in bare and "$minScore" not in bare and "$maxEpisodes" not in bare
+    full = build_discover_query(genre=True, min_score=True, max_episodes=True)
+    assert "genre: $genre" in full
+    assert "averageScore_greater: $minScore" in full
+    assert "episodes_lesser: $maxEpisodes" in full
+
+
+# ---------------------------------------------------------------- caching and responses
+
+
+async def test_success_is_cached_and_cache_is_isolated():
+    client, session, _ = make_client(ok({"Thing": {"a": [1, 2]}}))
+    first = await client.query("query { Thing }", {"x": 1})
+    first["Thing"]["a"].append(99)  # a caller mutating its copy must not corrupt the cache
+    second = await client.query("query { Thing }", {"x": 1})
+    assert second == {"Thing": {"a": [1, 2]}}
+    assert len(session.calls) == 1
+
+
+async def test_cache_expires_and_variables_matter():
+    client, session, clock = make_client(ok({"Thing": 1}))
+    await client.query("query { Thing }", {"x": 1}, ttl=10)
+    await client.query("query { Thing }", {"x": 2}, ttl=10)
+    assert len(session.calls) == 2
+    clock.advance(11)
+    await client.query("query { Thing }", {"x": 1}, ttl=10)
+    assert len(session.calls) == 3
+
+
+async def test_404_is_not_found_and_not_cached():
+    body = {"data": {"Media": None}, "errors": [{"message": "Not Found.", "status": 404}]}
+    client, session, _ = make_client(lambda q, v: FakeResponse(404, body))
+    with pytest.raises(AniListNotFound):
+        await client.query("query { Media }")
+    with pytest.raises(AniListNotFound):
+        await client.query("query { Media }")
+    assert len(session.calls) == 2
+
+
+async def test_429_uses_retry_after_and_blocks_further_requests():
+    client, session, clock = make_client(
+        lambda q, v: FakeResponse(429, {"data": None}, headers={"Retry-After": "17"})
+    )
+    with pytest.raises(AniListRateLimited) as caught:
+        await client.query("query { A }")
+    assert caught.value.retry_after == 17
+
+    with pytest.raises(AniListRateLimited) as blocked:  # no second network call while blocked
+        await client.query("query { B }")
+    assert 1 <= blocked.value.retry_after <= 17
+    assert len(session.calls) == 1
+
+    clock.advance(18)
+    session.handler = ok({"B": 1})
+    assert await client.query("query { B }") == {"B": 1}
+
+
+async def test_429_without_header_defaults_to_a_minute():
+    client, _, _ = make_client(lambda q, v: FakeResponse(429, {"data": None}))
+    with pytest.raises(AniListRateLimited) as caught:
+        await client.query("query { A }")
+    assert caught.value.retry_after == 60
+
+
+@pytest.mark.parametrize("status", [401, 403, 500, 502, 503])
+async def test_server_side_failures_are_unavailable(status):
+    client, _, _ = make_client(lambda q, v: FakeResponse(status, {"errors": [{"message": "x"}]}))
+    with pytest.raises(AniListUnavailable):
+        await client.query("query { A }")
+
+
+async def test_graphql_errors_with_status_200():
+    client, _, _ = make_client(
+        lambda q, v: FakeResponse(200, {"errors": [{"message": "Bad field", "status": 400}]})
+    )
+    with pytest.raises(AniListError, match="Bad field") as caught:
+        await client.query("query { A }")
+    assert type(caught.value) is AniListError
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse(200, raw="<html>not json</html>"),
+        FakeResponse(200, payload=["unexpected"]),
+        FakeResponse(200, payload={"data": None}),
+        FakeResponse(418, payload={}),
+    ],
+)
+async def test_unreadable_responses_are_unavailable(response):
+    client, _, _ = make_client(lambda q, v: response)
+    with pytest.raises(AniListUnavailable):
+        await client.query("query { A }")
+
+
+@pytest.mark.parametrize("failure", [asyncio.TimeoutError(), aiohttp.ClientConnectionError("boom")])
+async def test_network_failures_are_unavailable(failure):
+    client, _, _ = make_client(lambda q, v: failure)
+    with pytest.raises(AniListUnavailable):
+        await client.query("query { A }")
+
+
+# ---------------------------------------------------------------- local request budget
+
+
+async def test_budget_blocks_before_anilist_does_and_recovers():
+    client, session, clock = make_client(ok({"x": 1}), max_per_minute=3)
+    for i in range(3):
+        await client.query(f"query {{ q{i} }}")
+    with pytest.raises(AniListRateLimited) as caught:
+        await client.query("query { q3 }")
+    assert 1 <= caught.value.retry_after <= 60
+    assert len(session.calls) == 3
+    clock.advance(61)
+    await client.query("query { q3 }")
+    assert len(session.calls) == 4
+
+
+async def test_cached_answers_do_not_use_budget():
+    client, session, _ = make_client(ok({"x": 1}), max_per_minute=1)
+    for _ in range(5):
+        await client.query("query { same }")
+    assert len(session.calls) == 1
+
+
+async def test_low_priority_requests_stop_early_but_normal_ones_continue():
+    client, _, _ = make_client(ok({"x": 1}), max_per_minute=10)  # 60% of 10 = 6
+    for i in range(6):
+        await client.query(f"query {{ q{i} }}")
+    with pytest.raises(AniListRateLimited):
+        await client.query("query { low }", low_priority=True)
+    await client.query("query { normal }")  # still allowed
+
+
+def test_rate_budget_window_slides():
+    clock = FakeClock(0)
+    budget = RateBudget(2, window=60, clock=clock)
+    budget.record()
+    clock.advance(10)
+    budget.record()
+    assert budget.retry_after() == 50
+    clock.advance(50)
+    assert budget.retry_after() == 0
+    assert budget.used() == 1
+
+
+def test_ttl_cache_evicts_oldest_when_full():
+    cache = TTLCache(max_size=2, clock=FakeClock())
+    cache.set("a", 1, ttl=100)
+    cache.set("b", 2, ttl=100)
+    cache.set("c", 3, ttl=100)
+    assert cache.get("a") == (False, None)
+    assert cache.get("c") == (True, 3)
+    assert len(cache) == 2
+
+
+# ---------------------------------------------------------------- the bot's questions
+
+
+async def test_get_by_search_and_not_found_cases():
+    client, _, _ = make_client(ok({"Media": make_media(7)}))
+    assert (await client.get_by_search("frieren"))["id"] == 7
+
+    client, _, _ = make_client(ok({"Media": None}))
+    with pytest.raises(AniListNotFound):
+        await client.get_by_search("zzz")
+
+    client, _, _ = make_client(ok({"Media": make_media(8, isAdult=True)}))
+    with pytest.raises(AniListNotFound):
+        await client.get_by_id(8)  # adult titles are hidden even when asked for by id
+
+
+async def test_discover_converts_filters_for_exclusive_comparisons():
+    client, session, _ = make_client(ok({"Page": {"media": [make_media(1), None, make_media(2)]}}))
+    result = await client.discover(genre="Comedy", min_score=7, max_episodes=13, page=2)
+    assert [m["id"] for m in result] == [1, 2]
+    variables = session.calls[0]["variables"]
+    assert variables == {"page": 2, "genre": "Comedy", "minScore": 69, "maxEpisodes": 14}
+
+
+async def test_discover_without_filters_sends_only_the_page():
+    client, session, _ = make_client(ok({"Page": {"media": []}}))
+    assert await client.discover() == []
+    assert session.calls[0]["variables"] == {"page": 1}
+    assert "$genre" not in session.calls[0]["query"]
+
+
+async def test_airing_window_pagination_and_filtering():
+    pages = {
+        1: {
+            "pageInfo": {"hasNextPage": True},
+            "airingSchedules": [
+                {"airingAt": 100, "episode": 1, "media": make_media(1)},
+                {"airingAt": 110, "episode": 2, "media": None},
+                {"airingAt": 120, "episode": 3, "media": make_media(3, isAdult=True)},
+            ],
+        },
+        2: {
+            "pageInfo": {"hasNextPage": False},
+            "airingSchedules": [{"airingAt": 130, "episode": 4, "media": make_media(4)}],
+        },
+    }
+    client, session, _ = make_client(lambda q, v: {"Page": pages[v["page"]]})
+    entries, cut = await client.airing(1000, 2000, max_pages=5)
+    assert [e["airingAt"] for e in entries] == [100, 130]
+    assert cut is False
+    assert session.calls[0]["variables"] == {"start": 999, "end": 2000, "page": 1}
+    assert len(session.calls) == 2
+
+
+async def test_airing_reports_when_it_hit_the_page_limit():
+    page = {"pageInfo": {"hasNextPage": True}, "airingSchedules": []}
+    client, session, _ = make_client(lambda q, v: {"Page": page})
+    _, cut = await client.airing(0, 10, max_pages=3)
+    assert cut is True
+    assert len(session.calls) == 3
+
+
+async def test_autocomplete_and_popular_return_clean_lists():
+    client, _, _ = make_client(ok({"Page": {"media": [{"id": 1}, None]}}))
+    assert await client.autocomplete("fri") == [{"id": 1}]
+    assert await client.popular_media(3) == [{"id": 1}]
+
+
+async def test_autocomplete_still_works_with_a_budget_of_one():
+    client, _, _ = make_client(ok({"Page": {"media": []}}), max_per_minute=1)
+    assert await client.autocomplete("abc") == []
+
+
+ALL_QUERIES = [
+    anilist.Q_MEDIA_BY_SEARCH,
+    anilist.Q_MEDIA_BY_ID,
+    anilist.Q_AUTOCOMPLETE,
+    anilist.Q_AIRING,
+    anilist.Q_SEASON,
+    anilist.Q_CHARACTER_SEARCH,
+    anilist.Q_CHARACTER_BY_ID,
+    anilist.Q_STAFF_CHARACTERS,
+    anilist.Q_MEDIA_BY_IDS,
+    anilist.Q_RELATIONS,
+    anilist.Q_CATALOG,
+    anilist.Q_POPULAR,
+    *[
+        build_discover_query(genre=g, min_score=s, max_episodes=e)
+        for g, s, e in itertools.product([False, True], repeat=3)
+    ],
+]
+
+
+class _ArgumentCollector(Visitor):
+    def __init__(self):
+        super().__init__()
+        self.fields = {}  # field name -> argument names used
+        self.enum_values = {}  # argument name -> enum values used
+
+    def enter_field(self, node, *_):
+        names = {a.name.value for a in node.arguments or ()}
+        self.fields.setdefault(node.name.value, set()).update(names)
+
+    def enter_argument(self, node, *_):
+        value = node.value
+        values = value.values if isinstance(value, ListValueNode) else [value]
+        found = {v.value for v in values if isinstance(v, EnumValueNode)}
+        self.enum_values.setdefault(node.name.value, set()).update(found)
+
+
+@pytest.mark.parametrize("query", ALL_QUERIES)
+def test_query_arguments_and_enum_values_exist_in_the_anilist_schema(query):
+    collector = _ArgumentCollector()
+    visit(parse(query), collector)
+
+    character_query = query in (anilist.Q_CHARACTER_SEARCH, anilist.Q_CHARACTER_BY_ID)
+    # Under a character, `media` is Character.media, which has its own arguments.
+    media_args = schema.MEDIA_ARGS | (schema.CHARACTER_MEDIA_ARGS if character_query else set())
+    for field in ("Media", "media"):
+        assert collector.fields.get(field, set()) <= media_args, field
+    staff_query = query == anilist.Q_STAFF_CHARACTERS
+    for field in ("Character", "characters"):
+        allowed = schema.STAFF_CHARACTERS_ARGS if staff_query else schema.CHARACTER_ARGS
+        assert collector.fields.get(field, set()) <= allowed, field
+    assert collector.fields.get("Staff", set()) <= schema.STAFF_ARGS
+    assert collector.fields.get("airingSchedules", set()) <= schema.AIRING_SCHEDULE_ARGS
+    for field, allowed in schema.OTHER_FIELD_ARGS.items():
+        assert collector.fields.get(field, set()) <= allowed, field
+    assert collector.enum_values.get("format_in", set()) <= schema.MEDIA_FORMAT
+    assert collector.enum_values.get("type", set()) <= schema.MEDIA_TYPE
+    assert collector.enum_values.get("language", set()) <= schema.STAFF_LANGUAGE
+    assert (
+        collector.enum_values.get("sort", set())
+        <= schema.MEDIA_SORT | schema.AIRING_SORT | schema.CHARACTER_SORT
+    )
+
+
+def test_the_schema_check_really_catches_mistakes():
+    collector = _ArgumentCollector()
+    visit(parse("query { media(averageScore_gerater: 5, sort: POPULARTY_DESC) { id } }"), collector)
+    assert not collector.fields["media"] <= schema.MEDIA_ARGS
+    assert not collector.enum_values["sort"] <= schema.MEDIA_SORT
+
+
+def _field_names(query):
+    names = set()
+
+    class Collector(Visitor):
+        def enter_field(self, node, *_):
+            names.add(node.name.value)
+
+    visit(parse(query), Collector())
+    return names
+
+
+@pytest.mark.parametrize(
+    "query", [anilist.Q_MEDIA_BY_SEARCH, anilist.Q_MEDIA_BY_ID, anilist.Q_RELATIONS]
+)
+def test_related_show_fields_exist_in_the_anilist_schema(query):
+    # Media.relations -> MediaConnection.edges -> MediaEdge.{relationType, node}; checked against
+    # AniList's reference docs on 2026-11-16.
+    names = _field_names(query)
+    assert "relations" in names
+    assert names <= schema.QUERY_FIELD_NAMES
+
+
+async def test_catalog_page_reads_the_titles_and_whether_more_follow():
+    page = {
+        "Page": {
+            "pageInfo": {"hasNextPage": True},
+            "media": [
+                {"id": 1, "title": {"romaji": "A"}},
+                None,
+                {"id": 2, "title": {"romaji": "B"}},
+            ],
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    items, more = await client.catalog_page(3)
+    assert [m["id"] for m in items] == [1, 2] and more is True
+    assert session.calls[0]["variables"] == {"page": 3}
+
+    client, _, _ = make_client(
+        lambda q, v: {"Page": {"pageInfo": {"hasNextPage": False}, "media": []}}
+    )
+    assert await client.catalog_page(1) == ([], False)
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.catalog_page(1) == ([], False)
+
+
+async def test_catalog_pages_wait_their_turn_behind_the_commands():
+    client, session, _ = make_client(
+        lambda q, v: {"Page": {"pageInfo": {"hasNextPage": True}, "media": []}}, max_per_minute=10
+    )
+    for _ in range(6):  # low-priority share is 60% of 10
+        await client.query("query { x }", {"n": _}, ttl=0)
+    with pytest.raises(AniListRateLimited):
+        await client.catalog_page(1)
+
+
+# ---------------------------------------------------------------- characters
+
+
+def test_character_query_fields_exist_in_the_anilist_schema():
+    # Query.Character / Page.characters -> Character.{name, image, description, media};
+    # Character.media -> MediaConnection.edges -> MediaEdge.{characterRole, node, voiceActors}.
+    for query in (anilist.Q_CHARACTER_SEARCH, anilist.Q_CHARACTER_BY_ID):
+        assert _field_names(query) <= schema.CHARACTER_QUERY_FIELD_NAMES
+
+
+def test_the_voice_actor_queries_ask_for_japanese_and_english():
+    assert "language: JAPANESE" in anilist.Q_CHARACTER_BY_ID
+    assert "language: ENGLISH" in anilist.Q_CHARACTER_BY_ID
+
+
+def test_character_voice_actors_come_with_their_ids():
+    # the ids are what finds each actor's other characters
+    for alias in ("japanese: voiceActors", "english: voiceActors"):
+        line = next(line for line in anilist.Q_CHARACTER_BY_ID.splitlines() if alias in line)
+        assert "{ id name { full } }" in line
+
+
+def test_the_voice_actor_query_fields_exist_in_the_anilist_schema():
+    # Query.Staff -> Staff.characters -> CharacterConnection.edges -> CharacterEdge.{role,
+    # node, media}
+    names = _field_names(anilist.Q_STAFF_CHARACTERS)
+    assert names <= schema.STAFF_QUERY_FIELD_NAMES
+    assert "Staff" in names and "characters" in names
+
+
+def _found(id, adult=False, nodes=True):
+    media = {"nodes": [{"id": id * 10, "title": {"romaji": "Show"}, "isAdult": adult}]}
+    return {"id": id, "name": {"full": f"Char {id}"}, "media": media if nodes else {"nodes": []}}
+
+
+async def test_search_characters_keeps_only_usable_results():
+    page = {
+        "Page": {
+            "characters": [
+                _found(1),
+                None,
+                _found(2, adult=True),  # their most popular anime is adult-only
+                _found(3, nodes=False),  # no anime at all (manga only)
+                {"id": "x", "name": {"full": "Bad id"}, "media": {"nodes": [{"isAdult": False}]}},
+                {"id": 5, "name": {"full": "No media key"}},
+                _found(6),
+            ]
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    assert [c["id"] for c in await client.search_characters("rem")] == [1, 6]
+    assert session.calls[0]["variables"] == {"search": "rem"}
+    await client.search_characters("rem")
+    assert len(session.calls) == 1  # the same search is answered from the cache
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.search_characters("rem") == []
+
+
+def _character(*edges):
+    return {"Character": {"id": 7, "name": {"full": "Rem"}, "media": {"edges": list(edges)}}}
+
+
+def _edge(id, adult=False):
+    return {"characterRole": "MAIN", "node": {"id": id, "isAdult": adult}}
+
+
+async def test_get_character_drops_adult_and_broken_roles():
+    data = _character(_edge(1), None, _edge(2, adult=True), {"node": None}, {"node": {}}, _edge(3))
+    client, session, _ = make_client(lambda q, v: data)
+    character = await client.get_character(7)
+    assert [e["node"]["id"] for e in character["media"]["edges"]] == [1, 3]
+    assert session.calls[0]["variables"] == {"id": 7}
+
+
+async def test_get_character_not_found_cases():
+    for data in ({"Character": None}, _character(), _character(_edge(1, adult=True))):
+        client, _, _ = make_client(lambda q, v, d=data: d)
+        with pytest.raises(AniListNotFound):
+            await client.get_character(7)
+    client, _, _ = make_client(lambda q, v: FakeResponse(404, {"errors": [{"status": 404}]}))
+    with pytest.raises(AniListNotFound):
+        await client.get_character(7)
+
+
+# ---------------------------------------------------------------- a voice actor's characters
+
+
+def _voiced(id, shows=None, name=True, role="MAIN", favourites=None):
+    if shows is None:
+        shows = [{"id": id * 10, "title": {"romaji": "Show"}, "seasonYear": 2016, "isAdult": False}]
+    node = {"id": id, "name": {"full": f"Char {id}"}} if name else {"name": {"full": "No id"}}
+    if favourites is not None:
+        node["favourites"] = favourites
+    return {"role": role, "node": node, "media": shows}
+
+
+def _staff(*edges):
+    return {"Staff": {"id": 99, "characters": {"edges": list(edges)}}}
+
+
+async def test_get_voiced_characters_keeps_each_character_with_one_open_show():
+    adult = {"id": 5, "title": {"romaji": "Adult"}, "isAdult": True}
+    open_show = {"id": 6, "title": {"romaji": "Open"}, "isAdult": False}
+    data = _staff(
+        _voiced(1),
+        None,
+        {"role": "MAIN", "node": None, "media": [open_show]},
+        _voiced(2, shows=[adult]),  # only adult shows: dropped
+        _voiced(3, shows=[adult, open_show]),  # the adult one is skipped, the open one kept
+        _voiced(4, shows=[]),
+        _voiced(5, name=False),
+        {"role": "MAIN", "node": {"id": 6, "name": {}}, "media": "broken"},
+        {"role": "MAIN", "node": {"id": 7, "name": {}}, "media": 5},
+    )
+    client, session, _ = make_client(lambda q, v: data)
+    edges = await client.get_voiced_characters(99)
+    assert [e["node"]["id"] for e in edges] == [1, 3]
+    assert [m["id"] for e in edges for m in e["media"]] == [10, 6]
+    assert session.calls[0]["variables"] == {"id": 99}
+    await client.get_voiced_characters(99)
+    assert len(session.calls) == 1  # the same actor is answered from the cache
+
+
+async def test_get_voiced_characters_copes_with_empty_answers():
+    for data in ({"Staff": None}, {"Staff": {"characters": None}}, _staff()):
+        client, _, _ = make_client(lambda q, v, d=data: d)
+        assert await client.get_voiced_characters(99) == []
+    client, _, _ = make_client(lambda q, v: FakeResponse(404, {"errors": [{"status": 404}]}))
+    with pytest.raises(AniListNotFound):
+        await client.get_voiced_characters(99)
+
+
+# ---------------------------------------------------------------- several shows by id
+
+
+async def test_get_media_by_ids_returns_open_shows_keyed_by_id():
+    page = {
+        "Page": {
+            "media": [
+                make_media(3),
+                None,
+                make_media(1, isAdult=True),  # adult-only: left out
+                {"title": {"romaji": "No id"}},
+                make_media(2),
+            ]
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    found = await client.get_media_by_ids([3, 2, 3, 1, "x", True])
+    assert sorted(found) == [2, 3]
+    assert session.calls[0]["variables"] == {"ids": [1, 2, 3]}  # sorted, no repeats, ints only
+    await client.get_media_by_ids([2, 1, 3])  # the same ids in another order: still cached
+    assert len(session.calls) == 1
+
+
+async def test_get_media_by_ids_without_ids_asks_nothing():
+    client, session, _ = make_client(lambda q, v: {})
+    assert await client.get_media_by_ids([]) == {}
+    assert await client.get_media_by_ids([True, "x"]) == {}
+    assert session.calls == []
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.get_media_by_ids([1]) == {}
+
+
+async def test_get_media_by_ids_asks_for_at_most_50_shows():
+    client, session, _ = make_client(lambda q, v: {"Page": {"media": []}})
+    await client.get_media_by_ids(list(range(1, 80)))
+    assert session.calls[0]["variables"]["ids"] == list(range(1, 51))
+
+
+async def test_get_voiced_characters_puts_the_most_favourited_first():
+    data = _staff(
+        _voiced(1, favourites=5),
+        _voiced(2),  # no count: counts as 0
+        _voiced(3, favourites=900),
+        _voiced(4, favourites=5),  # ties keep AniList's order
+        _voiced(5, favourites=None),
+    )
+    client, _, _ = make_client(lambda q, v: data)
+    edges = await client.get_voiced_characters(99)
+    assert [e["node"]["id"] for e in edges] == [3, 1, 4, 2, 5]
+
+
+def test_the_voice_actor_query_asks_for_favourites_and_sorts_by_them():
+    assert "favourites" in anilist.Q_STAFF_CHARACTERS
+    assert "sort: [FAVOURITES_DESC]" in anilist.Q_STAFF_CHARACTERS

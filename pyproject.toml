@@ -1,0 +1,20 @@
+# Tool settings only. The bot is run with `python -m kagari`; it is not packaged for PyPI.
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Data copied from AniList's schema; long lines are fine there.
+"tests/anilist_schema.py" = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["kagari"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

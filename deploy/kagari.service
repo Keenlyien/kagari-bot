@@ -1,0 +1,32 @@
+# systemd unit for running the bot on a Linux machine (for example a Raspberry Pi).
+# Setup, once (adjust the repository URL):
+#   sudo mkdir -p /opt/kagari && sudo chown "$USER": /opt/kagari
+#   git clone <repository URL> /opt/kagari && cd /opt/kagari
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+#   cp .env.example .env && nano .env        # DISCORD_TOKEN, GUILD_ID, TIMEZONE
+#   sudo cp deploy/kagari.service /etc/systemd/system/kagari.service
+#   sudo sed -i "s/^User=.*/User=$USER/" /etc/systemd/system/kagari.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kagari
+# Logs: journalctl -u kagari -f. Update later with: bash deploy/deploy.sh
+[Unit]
+Description=Kagari (anime Discord bot)
+After=network-online.target
+Wants=network-online.target
+# If the bot keeps failing (for example a bad token), stop retrying instead of looping forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Replace CHANGE_ME with the Linux user that owns /opt/kagari (the sed command above does it).
+User=CHANGE_ME
+WorkingDirectory=/opt/kagari
+# Settings are read from /opt/kagari/.env by the bot itself.
+ExecStart=/opt/kagari/.venv/bin/python -m kagari
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
