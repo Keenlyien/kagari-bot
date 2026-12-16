@@ -41,7 +41,17 @@ def leaf_commands(bot):
 
 async def test_all_commands_register_and_meet_discords_rules(bot):
     top = {c.name for c in bot.tree.get_commands()}
-    assert top == {"anime", "recommend", "airing", "season", "character", "watchlist", "trivia"}
+    assert top == {
+        "anime",
+        "recommend",
+        "airing",
+        "season",
+        "character",
+        "watchlist",
+        "trivia",
+        "compare",
+        "studio",
+    }
     group = next(c for c in bot.tree.get_commands() if c.name == "watchlist")
     assert 1 <= len(group.description) <= 100 and len(group.commands) <= 25
     assert {c.name for c in group.commands} == {"add", "list", "set", "rate", "remove"}
@@ -90,6 +100,12 @@ async def test_command_parameters_are_declared_as_intended(bot):
     character = {p.name: p for p in commands["character"].parameters}
     assert list(character) == ["name"] and character["name"].required
     assert list(commands["trivia"].parameters) == []
+    compare = {p.name: p for p in commands["compare"].parameters}
+    assert list(compare) == ["first", "second"]
+    assert all(p.required and p.autocomplete for p in compare.values())
+    studio = {p.name: p for p in commands["studio"].parameters}
+    assert list(studio) == ["name"] and studio["name"].required
+    assert studio["name"].autocomplete
 
 
 async def test_rate_limit_errors_are_explained_to_the_user(bot):
@@ -171,6 +187,8 @@ async def test_setup_hook_wires_everything_up_and_close_releases_the_session(set
             "character",
             "watchlist",
             "trivia",
+            "compare",
+            "studio",
         }
         assert bot.tree.on_error == bot.on_app_command_error
         bot._sync_commands.assert_awaited_once()

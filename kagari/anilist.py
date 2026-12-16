@@ -279,6 +279,71 @@ query ($id: Int) {
 }
 """
 
+# Animation studios matching a name, best name match first. Producers and publishers are not
+# animation studios and have no main-studio shows, so the client drops them.
+Q_STUDIO_SEARCH = """
+query ($search: String) {
+  Page(page: 1, perPage: 25) {
+    studios(search: $search, sort: [SEARCH_MATCH]) {
+      id
+      name
+      isAnimationStudio
+      favourites
+    }
+  }
+}
+"""
+
+# The most favourited studios (producers and publishers included, the client drops them), one
+# page of 50. Used for the suggestions /studio shows before anything is typed.
+Q_STUDIO_POPULAR = """
+query ($page: Int) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    studios(sort: [FAVOURITES_DESC]) {
+      id
+      name
+      isAnimationStudio
+      favourites
+    }
+  }
+}
+"""
+
+# One studio and the 25 shows it is the main studio of, in the order given by $sort (a list of
+# MediaSort values, see STUDIO_SORTS). Studio.media takes `isMain`, `sort` and `perPage`.
+Q_STUDIO = """
+query ($id: Int, $sort: [MediaSort]) {
+  Studio(id: $id) {
+    id
+    name
+    siteUrl
+    favourites
+    media(isMain: true, sort: $sort, perPage: 25) {
+      nodes {
+        id
+        siteUrl
+        title { romaji english native }
+        format
+        status
+        episodes
+        averageScore
+        popularity
+        genres
+        isAdult
+        startDate { year month day }
+        coverImage { large color }
+      }
+    }
+  }
+}
+"""
+
+# The orders /studio offers, and the AniList sort each one asks for.
+STUDIO_SORTS = {"POPULARITY": "POPULARITY_DESC", "SCORE": "SCORE_DESC", "NEWEST": "START_DATE_DESC"}
+# /studio lists these formats, as /season does (specials and music videos would crowd the list).
+STUDIO_FORMATS = frozenset({"TV", "TV_SHORT", "MOVIE", "OVA", "ONA"})
+
 
 # One page of the local catalog: the most popular anime first, just the fields searching and
 # random picks need. AniList's own `search:` only matches whole words, so the bot keeps its own
@@ -409,6 +474,41 @@ def _parse_retry_after(value: Optional[str], default: int = 60) -> int:
 def _page_items(data: Json, field: str) -> list[Json]:
     page = data.get("Page") or {}
     return [item for item in (page.get(field) or []) if item]
+
+
+def order_shows(shows: list[Json], sort: str) -> list[Json]:
+    """Shows best first by POPULARITY, SCORE (unscored last) or NEWEST (undated last).
+
+    Equal values keep their order, and score ties go to the more popular show.
+    """
+
+    def popularity(show: Json) -> int:
+        return show.get("popularity") or 0
+
+    if sort == "SCORE":
+        return sorted(shows, key=lambda s: (-(s.get("averageScore") or 0), -popularity(s)))
+    if sort == "NEWEST":
+
+        def newest(show: Json) -> tuple[int, int, int, int]:
+            date = show.get("startDate") or {}
+            year = date.get("year") or 0  # no date: year 0, which sorts after every real year
+            # a show with a year but no month sorts as the last month of that year
+            month = date.get("month") or (12 if year else 0)
+            return (-year, -month, -(date.get("day") or 0), -popularity(show))
+
+        return sorted(shows, key=newest)
+    return sorted(shows, key=lambda s: -popularity(s))
+
+
+def _is_animation_studio(studio: Json) -> bool:
+    """True for a studio with an id and a name that is not marked as a producer or publisher."""
+    return (
+        isinstance(studio.get("id"), int)
+        and not isinstance(studio["id"], bool)
+        and isinstance(studio.get("name"), str)
+        and bool(studio["name"].strip())
+        and studio.get("isAnimationStudio") is not False
+    )
 
 
 def _has_open_anime_role(character: Json) -> bool:
@@ -657,6 +757,58 @@ class AniListClient:
                 result.append({"role": edge.get("role"), "node": node, "media": shows[:1]})
         result.sort(key=lambda e: -(e["node"].get("favourites") or 0))  # stable: ties keep order
         return result
+
+    async def search_studios(self, search: str) -> list[Json]:
+        """Up to 25 animation studios matching a name, best match first."""
+        data = await self.query(Q_STUDIO_SEARCH, {"search": search}, ttl=3600)
+        return [s for s in _page_items(data, "studios") if _is_animation_studio(s)]
+
+    async def popular_studios(self, page: int) -> tuple[list[Json], bool]:
+        """One page (50 at most) of the most favourited animation studios, and whether more follow.
+
+        Low priority: suggestions are a nice extra, so they must not use up the budget that the
+        commands themselves need.
+        """
+        data = await self.query(Q_STUDIO_POPULAR, {"page": page}, ttl=3600, low_priority=True)
+        block = data.get("Page") or {}
+        studios = [s for s in _page_items(data, "studios") if _is_animation_studio(s)]
+        return studios, bool((block.get("pageInfo") or {}).get("hasNextPage"))
+
+    async def get_studio(self, studio_id: int, sort: str = "POPULARITY") -> Json:
+        """A studio and the shows it is the main studio of, as `{"id", "name", "siteUrl",
+        "favourites", "shows"}`.
+
+        `shows` holds at most 25 TV, TV Short, movie, OVA and ONA shows (adult-only ones removed),
+        the top of the whole list in the order `sort` names (POPULARITY, SCORE or NEWEST). AniList
+        is asked for them in that order and they are sorted again here, so the order never depends
+        on how AniList treats shows with no score or no date. Raises AniListNotFound for a studio
+        AniList does not know.
+        """
+        order = STUDIO_SORTS.get(sort, STUDIO_SORTS["POPULARITY"])
+        data = await self.query(Q_STUDIO, {"id": studio_id, "sort": [order]}, ttl=3600)
+        studio = data.get("Studio")
+        if not isinstance(studio, dict) or not isinstance(studio.get("id"), int):
+            raise AniListNotFound("No matching studio")
+        nodes = (studio.get("media") or {}).get("nodes") or []
+        shows: list[Json] = []
+        seen: set[int] = set()
+        for node in nodes:
+            if (
+                isinstance(node, dict)
+                and isinstance(node.get("id"), int)
+                and node["id"] not in seen
+                and not node.get("isAdult")
+                and node.get("format") in STUDIO_FORMATS
+            ):
+                seen.add(node["id"])
+                shows.append(node)
+        return {
+            "id": studio["id"],
+            "name": studio.get("name") or "Unknown studio",
+            "siteUrl": studio.get("siteUrl"),
+            "favourites": studio.get("favourites"),
+            "shows": order_shows(shows, sort),
+        }
 
     async def popular_media(self, page: int) -> list[Json]:
         data = await self.query(Q_POPULAR, {"page": page}, ttl=3600)

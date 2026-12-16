@@ -106,3 +106,19 @@ STAFF_QUERY_FIELD_NAMES = {
     "Staff", "id", "characters", "edges", "role", "node", "name", "full", "favourites",
     "media", "title", "romaji", "english", "seasonYear", "isAdult",
 }  # fmt: skip
+
+# Query.Studio and Page.studios, Studio.media (checked 2026-12-16 against AniList's reference docs).
+# Studio.media returns a MediaConnection and takes these, not the Media arguments above.
+STUDIO_ARGS = {"id", "search", "id_not", "id_in", "id_not_in", "sort"}
+STUDIO_MEDIA_ARGS = {"sort", "isMain", "onList", "page", "perPage"}
+STUDIO_SORT = {
+    "ID", "ID_DESC", "NAME", "NAME_DESC", "SEARCH_MATCH", "FAVOURITES", "FAVOURITES_DESC",
+}  # fmt: skip
+
+# Every field name the two studio queries select (Studio, StudioConnection.nodes, Media).
+STUDIO_QUERY_FIELD_NAMES = {
+    "Page", "studios", "Studio", "id", "name", "isAnimationStudio", "favourites", "siteUrl",
+    "media", "nodes", "title", "romaji", "english", "native", "format", "status", "episodes",
+    "averageScore", "popularity", "genres", "isAdult", "startDate", "year", "month", "day",
+    "coverImage", "large", "color", "pageInfo", "hasNextPage",
+}  # fmt: skip

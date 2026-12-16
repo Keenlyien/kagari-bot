@@ -37,6 +37,9 @@ def ok(data=None):
         anilist.Q_SEASON,
         anilist.Q_CHARACTER_SEARCH,
         anilist.Q_CHARACTER_BY_ID,
+        anilist.Q_STUDIO_SEARCH,
+        anilist.Q_STUDIO_POPULAR,
+        anilist.Q_STUDIO,
         anilist.Q_RELATIONS,
         anilist.Q_CATALOG,
         anilist.Q_POPULAR,
@@ -293,6 +296,9 @@ ALL_QUERIES = [
     anilist.Q_CHARACTER_BY_ID,
     anilist.Q_STAFF_CHARACTERS,
     anilist.Q_MEDIA_BY_IDS,
+    anilist.Q_STUDIO_SEARCH,
+    anilist.Q_STUDIO_POPULAR,
+    anilist.Q_STUDIO,
     anilist.Q_RELATIONS,
     anilist.Q_CATALOG,
     anilist.Q_POPULAR,
@@ -328,6 +334,8 @@ def test_query_arguments_and_enum_values_exist_in_the_anilist_schema(query):
     character_query = query in (anilist.Q_CHARACTER_SEARCH, anilist.Q_CHARACTER_BY_ID)
     # Under a character, `media` is Character.media, which has its own arguments.
     media_args = schema.MEDIA_ARGS | (schema.CHARACTER_MEDIA_ARGS if character_query else set())
+    if query == anilist.Q_STUDIO:  # Studio.media has its own arguments too
+        media_args = schema.STUDIO_MEDIA_ARGS
     for field in ("Media", "media"):
         assert collector.fields.get(field, set()) <= media_args, field
     staff_query = query == anilist.Q_STAFF_CHARACTERS
@@ -335,15 +343,20 @@ def test_query_arguments_and_enum_values_exist_in_the_anilist_schema(query):
         allowed = schema.STAFF_CHARACTERS_ARGS if staff_query else schema.CHARACTER_ARGS
         assert collector.fields.get(field, set()) <= allowed, field
     assert collector.fields.get("Staff", set()) <= schema.STAFF_ARGS
+    assert collector.fields.get("Studio", set()) <= schema.STUDIO_ARGS
     assert collector.fields.get("airingSchedules", set()) <= schema.AIRING_SCHEDULE_ARGS
     for field, allowed in schema.OTHER_FIELD_ARGS.items():
+        if (
+            field == "studios" and query == anilist.Q_STUDIO_SEARCH
+        ):  # Page.studios, not Media.studios
+            allowed = schema.STUDIO_ARGS
         assert collector.fields.get(field, set()) <= allowed, field
     assert collector.enum_values.get("format_in", set()) <= schema.MEDIA_FORMAT
     assert collector.enum_values.get("type", set()) <= schema.MEDIA_TYPE
     assert collector.enum_values.get("language", set()) <= schema.STAFF_LANGUAGE
     assert (
         collector.enum_values.get("sort", set())
-        <= schema.MEDIA_SORT | schema.AIRING_SORT | schema.CHARACTER_SORT
+        <= schema.MEDIA_SORT | schema.AIRING_SORT | schema.CHARACTER_SORT | schema.STUDIO_SORT
     )
 
 
@@ -596,3 +609,186 @@ async def test_get_voiced_characters_puts_the_most_favourited_first():
 def test_the_voice_actor_query_asks_for_favourites_and_sorts_by_them():
     assert "favourites" in anilist.Q_STAFF_CHARACTERS
     assert "sort: [FAVOURITES_DESC]" in anilist.Q_STAFF_CHARACTERS
+
+
+# ---------------------------------------------------------------- studios
+
+
+def test_studio_query_fields_exist_in_the_anilist_schema():
+    # Page.studios and Query.Studio -> Studio.{name, isAnimationStudio, favourites, siteUrl, media};
+    # Studio.media -> MediaConnection.nodes -> Media.
+    for query in (anilist.Q_STUDIO_SEARCH, anilist.Q_STUDIO_POPULAR, anilist.Q_STUDIO):
+        assert _field_names(query) <= schema.STUDIO_QUERY_FIELD_NAMES
+
+
+def test_the_studio_query_asks_for_main_studio_shows_only():
+    assert "isMain: true" in anilist.Q_STUDIO
+    assert "$sort: [MediaSort]" in anilist.Q_STUDIO
+    assert "perPage: 25" in anilist.Q_STUDIO  # Studio.media allows 25 at most
+
+
+def test_every_studio_sort_is_a_real_anilist_media_sort():
+    assert set(anilist.STUDIO_SORTS.values()) <= schema.MEDIA_SORT
+    assert set(anilist.STUDIO_SORTS) == {"POPULARITY", "SCORE", "NEWEST"}
+
+
+def _studio_show(id, *, format="TV", adult=False, score=None, popularity=None, year=None, **extra):
+    show = {
+        "id": id,
+        "title": {"romaji": f"Show {id}"},
+        "format": format,
+        "isAdult": adult,
+        "averageScore": score,
+        "popularity": popularity,
+        "startDate": {"year": year, "month": None, "day": None},
+    }
+    show.update(extra)
+    return show
+
+
+def _studio(*shows, id=7, name="Studio Seven"):
+    media = {"nodes": list(shows)}
+    studio = {"id": id, "name": name, "siteUrl": "https://anilist.co/studio/7", "favourites": 99}
+    return {"Studio": {**studio, "media": media}}
+
+
+async def test_search_studios_keeps_only_animation_studios_with_an_id_and_a_name():
+    page = {
+        "Page": {
+            "studios": [
+                {"id": 1, "name": "Madhouse", "isAnimationStudio": True},
+                None,
+                {"id": 2, "name": "Aniplex", "isAnimationStudio": False},  # a producer
+                {"id": 3, "name": "   ", "isAnimationStudio": True},
+                {"id": "x", "name": "Bad id", "isAnimationStudio": True},
+                {"id": True, "name": "Bool id", "isAnimationStudio": True},
+                {"id": 6, "name": "No flag"},
+                {"id": 7, "isAnimationStudio": True},
+            ]
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    found = await client.search_studios("mad")
+    assert [s["id"] for s in found] == [1, 6]
+    assert session.calls[0]["variables"] == {"search": "mad"}
+    await client.search_studios("mad")  # cached
+    assert len(session.calls) == 1
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.search_studios("x") == []
+
+
+async def test_get_studio_asks_for_the_order_and_drops_adult_and_odd_formats():
+    data = _studio(
+        _studio_show(1, popularity=50),
+        None,
+        _studio_show(2, adult=True, popularity=900),  # adult-only: left out
+        _studio_show(3, format="MUSIC", popularity=800),  # not a show: left out
+        _studio_show(4, format="SPECIAL", popularity=700),
+        _studio_show(5, format=None, popularity=600),
+        _studio_show(1, popularity=50),  # the same show twice
+        {"title": {"romaji": "No id"}, "format": "TV"},
+        _studio_show(6, format="MOVIE", popularity=60),
+    )
+    client, session, _ = make_client(lambda q, v: data)
+    studio = await client.get_studio(7)
+    assert [s["id"] for s in studio["shows"]] == [6, 1]
+    assert studio["name"] == "Studio Seven" and studio["favourites"] == 99
+    assert studio["id"] == 7 and studio["siteUrl"] == "https://anilist.co/studio/7"
+    assert session.calls[0]["variables"] == {"id": 7, "sort": ["POPULARITY_DESC"]}
+    await client.get_studio(7, "SCORE")
+    assert session.calls[1]["variables"] == {"id": 7, "sort": ["SCORE_DESC"]}
+    await client.get_studio(7, "NEWEST")
+    assert session.calls[2]["variables"]["sort"] == ["START_DATE_DESC"]
+    await client.get_studio(7, "nonsense")  # an unknown order is the popularity one (cached)
+    assert len(session.calls) == 3
+
+
+async def test_get_studio_orders_the_shows_itself():
+    data = _studio(
+        _studio_show(1, score=80, popularity=10, year=2020),
+        _studio_show(2, score=None, popularity=999, year=None),
+        _studio_show(3, score=90, popularity=5, year=2024),
+        _studio_show(4, score=80, popularity=30, year=2022),
+    )
+    client, _, _ = make_client(lambda q, v: data)
+    ids = lambda studio: [s["id"] for s in studio["shows"]]  # noqa: E731
+    assert ids(await client.get_studio(7, "POPULARITY")) == [2, 4, 1, 3]
+    assert ids(await client.get_studio(7, "SCORE")) == [3, 4, 1, 2]  # equal scores: more popular
+    assert ids(await client.get_studio(7, "NEWEST")) == [3, 4, 1, 2]  # undated shows go last
+
+
+def test_order_shows_by_release_date_uses_month_and_day_and_keeps_ties_stable():
+    def show(id, year, month=None, day=None, popularity=0):
+        return {
+            "id": id,
+            "popularity": popularity,
+            "startDate": {"year": year, "month": month, "day": day},
+        }
+
+    shows = [
+        show(1, 2023, 1, 5),
+        show(2, 2023, 11, 2),
+        show(3, 2023, 11, 20),
+        show(4, 2023),  # only a year: counts as the end of that year
+        show(5, 2022, 12, 31),
+        show(6, None),
+        {"id": 7},  # no date at all
+        show(8, 2023, 1, 5, popularity=5),  # same day as 1: the more popular one first
+    ]
+    ordered = [s["id"] for s in anilist.order_shows(shows, "NEWEST")]
+    assert ordered == [4, 3, 2, 8, 1, 5, 6, 7]
+
+
+async def test_get_studio_raises_not_found_for_an_unknown_studio():
+    for data in ({"Studio": None}, {}, {"Studio": {"name": "No id"}}, {"Studio": {"id": "7"}}):
+        client, _, _ = make_client(lambda q, v, data=data: data)
+        with pytest.raises(AniListNotFound):
+            await client.get_studio(7)
+
+
+async def test_get_studio_copes_with_a_studio_without_shows():
+    for media in (None, {}, {"nodes": None}, {"nodes": []}):
+        data = {"Studio": {"id": 7, "name": "Empty", "media": media}}
+        client, _, _ = make_client(lambda q, v, data=data: data)
+        studio = await client.get_studio(7)
+        assert studio["shows"] == [] and studio["name"] == "Empty"
+
+
+async def test_popular_studios_returns_a_page_of_animation_studios_and_whether_more_follow():
+    page = {
+        "Page": {
+            "pageInfo": {"hasNextPage": True},
+            "studios": [
+                {"id": 1, "name": "MAPPA", "isAnimationStudio": True, "favourites": 9},
+                None,
+                {"id": 2, "name": "Aniplex", "isAnimationStudio": False},  # a producer
+                {"id": "x", "name": "Bad id", "isAnimationStudio": True},
+                {"id": 3, "name": " ", "isAnimationStudio": True},
+                {"id": 4, "name": "Bones"},
+            ],
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    studios, more = await client.popular_studios(2)
+    assert [s["id"] for s in studios] == [1, 4] and more is True
+    assert session.calls[0]["variables"] == {"page": 2}
+    client, _, _ = make_client(lambda q, v: {"Page": {"pageInfo": {"hasNextPage": False}}})
+    assert await client.popular_studios(1) == ([], False)
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.popular_studios(1) == ([], False)
+
+
+async def test_popular_studios_wait_their_turn_behind_the_commands():
+    client, _, _ = make_client(
+        lambda q, v: {"Page": {"pageInfo": {"hasNextPage": True}, "studios": []}},
+        max_per_minute=10,
+    )
+    for n in range(6):  # low-priority share is 60% of 10
+        await client.query("query { x }", {"n": n}, ttl=0)
+    with pytest.raises(AniListRateLimited):
+        await client.popular_studios(1)
+
+
+def test_the_popular_studios_query_sorts_by_favourites_and_stays_in_the_schema():
+    assert "sort: [FAVOURITES_DESC]" in anilist.Q_STUDIO_POPULAR
+    assert "FAVOURITES_DESC" in schema.STUDIO_SORT

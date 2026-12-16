@@ -27,6 +27,8 @@ EXTENSIONS = (
     "kagari.cogs.character",
     "kagari.cogs.watchlist",
     "kagari.cogs.trivia",
+    "kagari.cogs.compare",
+    "kagari.cogs.studio",
 )
 
 
