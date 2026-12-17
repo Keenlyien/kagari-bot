@@ -279,6 +279,74 @@ query ($id: Int) {
 }
 """
 
+# The fields of a /top card: the same as a /season card, plus how popular and how trending it is.
+TOP_FRAGMENT = """
+fragment TopFields on Media {
+  id
+  siteUrl
+  title { romaji english native }
+  format
+  status
+  episodes
+  averageScore
+  popularity
+  trending
+  genres
+  isAdult
+  startDate { year month day }
+  coverImage { large color }
+}
+"""
+
+# One page of the most favourited characters, with their single most popular anime (as in
+# Q_CHARACTER_SEARCH, to tell apart namesakes and drop adult-only ones). /random-char rolls a page.
+Q_CHARACTER_POPULAR = """
+query ($page: Int) {
+  Page(page: $page, perPage: 50) {
+    characters(sort: [FAVOURITES_DESC]) {
+      id
+      name { full }
+      favourites
+      media(type: ANIME, sort: [POPULARITY_DESC], perPage: 1) {
+        nodes { id title { romaji english } seasonYear isAdult }
+      }
+    }
+  }
+}
+"""
+
+# The orders /top offers, the AniList sort each one asks for, and the formats it can narrow to.
+TOP_SORTS = {"SCORE": "SCORE_DESC", "POPULARITY": "POPULARITY_DESC", "TRENDING": "TRENDING_DESC"}
+TOP_FORMATS = ("TV", "MOVIE", "OVA", "ONA")
+TOP_SIZE = 10
+# By score, a show needs this many people listing it, so one with a perfect score from a handful of
+# fans does not win. (AniList's `popularity` is the number of lists a show is on.)
+TOP_MIN_POPULARITY = 5000
+RANDOM_CHARACTER_PAGES = 20  # pages of 50: the 1,000 most favourited characters
+
+
+def build_top_query(*, genre: bool, format: bool, min_popularity: bool) -> str:
+    """The /top query. Only the filters in use are declared, so no null arguments are sent."""
+    declarations = ["$sort: [MediaSort]"]
+    arguments = ["type: ANIME", "isAdult: false", "sort: $sort"]
+    if format:
+        declarations.append("$format: MediaFormat")
+        arguments.append("format: $format")
+    else:
+        arguments.append("format_in: [TV, TV_SHORT, MOVIE, OVA, ONA]")
+    if genre:
+        declarations.append("$genre: String")
+        arguments.append("genre: $genre")
+    if min_popularity:
+        declarations.append("$minPopularity: Int")
+        arguments.append("popularity_greater: $minPopularity")
+    return (
+        f"query ({', '.join(declarations)}) {{"
+        f" Page(page: 1, perPage: {TOP_SIZE}) {{"
+        f" media({', '.join(arguments)}) {{ ...TopFields }} }} }}" + TOP_FRAGMENT
+    )
+
+
 # Animation studios matching a name, best name match first. Producers and publishers are not
 # animation studios and have no main-studio shows, so the client drops them.
 Q_STUDIO_SEARCH = """
@@ -497,6 +565,19 @@ def order_shows(shows: list[Json], sort: str) -> list[Json]:
             return (-year, -month, -(date.get("day") or 0), -popularity(show))
 
         return sorted(shows, key=newest)
+    return sorted(shows, key=lambda s: -popularity(s))
+
+
+def order_top(shows: list[Json], sort: str) -> list[Json]:
+    """Shows best first by SCORE, POPULARITY or TRENDING; ties go to the more popular show."""
+
+    def popularity(show: Json) -> int:
+        return show.get("popularity") or 0
+
+    if sort == "SCORE":
+        return sorted(shows, key=lambda s: (-(s.get("averageScore") or 0), -popularity(s)))
+    if sort == "TRENDING":
+        return sorted(shows, key=lambda s: (-(s.get("trending") or 0), -popularity(s)))
     return sorted(shows, key=lambda s: -popularity(s))
 
 
@@ -809,6 +890,43 @@ class AniListClient:
             "favourites": studio.get("favourites"),
             "shows": order_shows(shows, sort),
         }
+
+    async def top(
+        self, sort: str = "SCORE", *, genre: Optional[str] = None, format: Optional[str] = None
+    ) -> list[Json]:
+        """The top 10 anime by SCORE, POPULARITY or TRENDING, optionally of one genre and format.
+
+        An unknown order means SCORE. By score, shows that few people list are left out (see
+        TOP_MIN_POPULARITY). Adult-only shows are dropped, and the order is applied again here
+        so it never depends on how AniList treats shows with no score.
+        """
+        sort = sort if sort in TOP_SORTS else "SCORE"
+        variables: Json = {"sort": [TOP_SORTS[sort]]}
+        if genre:
+            variables["genre"] = genre
+        if format in TOP_FORMATS:
+            variables["format"] = format
+        if sort == "SCORE":
+            variables["minPopularity"] = TOP_MIN_POPULARITY
+        query = build_top_query(
+            genre="genre" in variables,
+            format="format" in variables,
+            min_popularity="minPopularity" in variables,
+        )
+        data = await self.query(query, variables, ttl=3600)
+        shows = [
+            m
+            for m in _page_items(data, "media")
+            if isinstance(m.get("id"), int)
+            and not isinstance(m["id"], bool)
+            and not m.get("isAdult")
+        ]
+        return order_top(shows, sort)[:TOP_SIZE]
+
+    async def popular_characters(self, page: int) -> list[Json]:
+        """One page (50 at most) of the most favourited characters. Adult-only ones are left out."""
+        data = await self.query(Q_CHARACTER_POPULAR, {"page": page}, ttl=3600)
+        return [c for c in _page_items(data, "characters") if _has_open_anime_role(c)]
 
     async def popular_media(self, page: int) -> list[Json]:
         data = await self.query(Q_POPULAR, {"page": page}, ttl=3600)

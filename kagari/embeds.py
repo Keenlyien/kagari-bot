@@ -9,6 +9,7 @@ from discord.utils import escape_markdown
 from kagari.textutil import strip_markup, truncate
 
 DEFAULT_COLOR = 0x5865F2
+GALLERY_URL = "https://anilist.co"  # embeds sharing one link are shown by Discord as one card
 FORMAT_LABELS = {
     "TV": "TV",
     "TV_SHORT": "TV Short",
@@ -109,3 +110,20 @@ def build_media_embed(
 
     embed.set_footer(text=footer or "Data from AniList")
     return embed
+
+
+def attach_covers(main: discord.Embed, covers: list[Optional[str]]) -> list[discord.Embed]:
+    """Put up to two cover pictures in a row under `main`, which is returned first.
+
+    Discord shows embeds that share the same link as a single card whose pictures sit in a row.
+    So the first cover is the picture of `main`, and the second is an extra embed that holds
+    nothing but its picture. Missing covers are skipped.
+    """
+    urls = [u for u in covers if isinstance(u, str) and u]
+    embeds = [main]
+    if urls:
+        main.url = GALLERY_URL
+        main.set_image(url=urls[0])
+    if len(urls) > 1:
+        embeds.append(discord.Embed(url=GALLERY_URL).set_image(url=urls[1]))
+    return embeds

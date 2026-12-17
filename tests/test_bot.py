@@ -51,6 +51,9 @@ async def test_all_commands_register_and_meet_discords_rules(bot):
         "trivia",
         "compare",
         "studio",
+        "top",
+        "random-char",
+        "higher-lower",
     }
     group = next(c for c in bot.tree.get_commands() if c.name == "watchlist")
     assert 1 <= len(group.description) <= 100 and len(group.commands) <= 25
@@ -106,6 +109,14 @@ async def test_command_parameters_are_declared_as_intended(bot):
     studio = {p.name: p for p in commands["studio"].parameters}
     assert list(studio) == ["name"] and studio["name"].required
     assert studio["name"].autocomplete
+    top = {p.name: p for p in commands["top"].parameters}
+    assert [p.display_name for p in top.values()] == ["genre", "format"]  # fmt is shown as format
+    assert not any(p.required for p in top.values())
+    assert len(top["genre"].choices) == 17 and len(top["fmt"].choices) == 4
+    assert list(commands["random-char"].parameters) == []
+    higher_lower = {p.name: p for p in commands["higher-lower"].parameters}
+    assert list(higher_lower) == ["metric"] and not higher_lower["metric"].required
+    assert [c.value for c in higher_lower["metric"].choices] == ["score", "episodes"]
 
 
 async def test_rate_limit_errors_are_explained_to_the_user(bot):
@@ -189,6 +200,9 @@ async def test_setup_hook_wires_everything_up_and_close_releases_the_session(set
             "trivia",
             "compare",
             "studio",
+            "top",
+            "random-char",
+            "higher-lower",
         }
         assert bot.tree.on_error == bot.on_app_command_error
         bot._sync_commands.assert_awaited_once()

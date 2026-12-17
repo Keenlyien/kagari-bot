@@ -12,9 +12,12 @@ Kagari is an anime Discord bot written in Python with [discord.py](https://disco
 | `/season [winter / spring / summer / fall] [year]` | The top 25 anime of a season as cards, 5 per page, with a **Sort** button for popularity or score. Defaults to the current season. |
 | `/compare <first> <second>` | Two anime side by side in one card: two columns (score, popularity, episodes, format, status, year, studio, genres) with both covers in a row, and a 🏆 on the higher score and the higher popularity. Title suggestions as in `/anime`. |
 | `/studio <name>` | An animation studio and the shows it is the main studio of, as cards (5 per page), with a **Sort** button (popularity, score, newest), a dropdown that opens a show's full card and a dropdown of other matching studios. The name box suggests 25 random well-known studios each time, and narrows them as you type. |
+| `/top [genre] [format]` | The top 10 anime as cards (5 per page), optionally of one genre and one format (TV, Movie, OVA, ONA). A **Sort** button cycles score, popularity and trending. |
+| `/random-char` | A random anime character from the 1,000 most loved, as a `/character` card (voice actors and their other roles included), with a **Roll again** button. |
+| `/higher-lower [metric]` | A game: two anime side by side, does the second one have a higher or lower score (or more episodes)? **Higher** / **Lower** buttons, a streak, and your best streak is saved. |
 | `/airing [today / tomorrow / next 7 days]` | The most popular episodes airing in that window, as cards with times shown in each viewer's local time. |
 | `/watchlist add / list / set / rate / remove` | A private, per-user watchlist (Plan to watch, Watching, Completed) with 1–10 ratings for completed shows, shown as cards. Stored in a local SQLite file. |
-| `/trivia` | Guess the anime from its synopsis, with answer buttons and a streak counter. |
+| `/trivia` | Guess the anime from its synopsis, with answer buttons and a streak counter. Your best streak is saved. |
 
 Adult titles are hidden wherever AniList flags them. The bot keeps its own request budget and cache so it stays within AniList's rate limit.
 
@@ -81,7 +84,7 @@ kagari/
   errors.py        friendly error messages
   check.py         AniList check at start-up
   db.py            SQLite watchlist storage
-  cogs/            one file per command: lookup, recommend, character, season, compare, studio, airing, watchlist, trivia
+  cogs/            one file per command: lookup, recommend, character, season, compare, studio, top, randomchar, higherlower, airing, watchlist, trivia
 tests/             automated tests
 deploy/            systemd unit and deploy script
 ```

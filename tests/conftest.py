@@ -11,7 +11,7 @@ import pytest
 from kagari.anilist import AniListClient
 from kagari.catalog import Catalog
 from kagari.config import Settings
-from kagari.db import WatchlistDB
+from kagari.db import StatsDB, WatchlistDB
 
 
 class FakeResponse:
@@ -143,7 +143,7 @@ def make_client(handler, *, clock=None, max_per_minute=25):
     return client, session, clock
 
 
-def make_bot(client, settings, catalog=None, session=None, watchlist=None):
+def make_bot(client, settings, catalog=None, session=None, watchlist=None, stats=None):
     """The few attributes the cogs use from the real bot."""
     return SimpleNamespace(
         anilist=client,
@@ -151,6 +151,7 @@ def make_bot(client, settings, catalog=None, session=None, watchlist=None):
         catalog=catalog if catalog is not None else Catalog(),
         session=session,
         watchlist=watchlist or WatchlistDB(settings.data_dir / "watchlist.db"),
+        stats=stats or StatsDB(settings.data_dir / "watchlist.db"),
         get_cog=lambda name: None,
     )
 

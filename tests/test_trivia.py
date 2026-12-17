@@ -263,3 +263,46 @@ async def test_answers_form_a_two_by_two_grid_with_next_on_its_own_row(settings)
     assert [c.row for c in view.children] == [0, 0, 1, 1]
     await view.children[0].callback(make_interaction())
     assert next(c for c in view.children if isinstance(c, NextButton)).row == 2
+
+
+# ---------------------------------------------------------------- saved streaks
+
+
+async def test_answers_are_saved_to_the_database_after_the_reply(settings):
+    from kagari.db import TRIVIA, GameStats
+
+    cog, _ = make_cog(settings)
+    _, view = await start_round(cog)
+    right = next(c for c in view.children if c.media_id == view.question.answer_id)
+    await right.callback(make_interaction())
+    assert await cog.bot.stats.get(42, TRIVIA) == GameStats(1, 1, 1)
+    _, view = await start_round(cog)
+    wrong = next(c for c in view.children if c.media_id != view.question.answer_id)
+    await wrong.callback(make_interaction())
+    assert await cog.bot.stats.get(42, TRIVIA) == GameStats(1, 1, 2)
+
+
+async def test_a_timed_out_round_is_saved_as_a_miss(settings):
+    from kagari.db import TRIVIA, GameStats
+
+    cog, _ = make_cog(settings)
+    _, view = await start_round(cog)
+    await view.on_timeout()
+    assert await cog.bot.stats.get(42, TRIVIA) == GameStats(0, 0, 1)
+
+
+async def test_a_broken_database_never_breaks_a_round(settings):
+    from kagari.db import StatsUnavailable
+
+    class Broken:
+        async def record_round(self, *args, **kwargs):
+            raise StatsUnavailable()
+
+    cog, _ = make_cog(settings)
+    cog.bot.stats = Broken()
+    _, view = await start_round(cog)
+    right = next(c for c in view.children if c.media_id == view.question.answer_id)
+    interaction = make_interaction()
+    await right.callback(interaction)
+    assert interaction.response.edit_message.call_args.kwargs["embed"].title == "✅ Correct!"
+    assert cog.streaks.get(42) == (1, 1)

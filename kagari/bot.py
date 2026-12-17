@@ -14,7 +14,7 @@ from kagari.anilist import AniListClient
 from kagari.catalog import Catalog
 from kagari.check import check_suggestions
 from kagari.config import Settings
-from kagari.db import WatchlistDB
+from kagari.db import StatsDB, WatchlistDB
 from kagari.errors import describe_error
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,9 @@ EXTENSIONS = (
     "kagari.cogs.trivia",
     "kagari.cogs.compare",
     "kagari.cogs.studio",
+    "kagari.cogs.top",
+    "kagari.cogs.randomchar",
+    "kagari.cogs.higherlower",
 )
 
 
@@ -45,6 +48,7 @@ class KagariBot(commands.Bot):
         self.anilist: Optional[AniListClient] = None
         self.catalog = Catalog(settings.data_dir / "catalog.json")
         self.watchlist = WatchlistDB(settings.data_dir / "watchlist.db")
+        self.stats = StatsDB(settings.data_dir / "watchlist.db")  # same file: one thing to back up
         self._anilist_check: Optional[asyncio.Task] = None
         self._catalog_task: Optional[asyncio.Task] = None
 

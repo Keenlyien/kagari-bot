@@ -11,13 +11,19 @@ from discord.utils import escape_markdown
 
 from kagari.anilist import AniListNotFound
 from kagari.cogs.lookup import resolve_media, search_choice
-from kagari.embeds import DEFAULT_COLOR, FORMAT_LABELS, STATUS_LABELS, display_title
+from kagari.embeds import (
+    DEFAULT_COLOR,
+    FORMAT_LABELS,
+    GALLERY_URL,
+    STATUS_LABELS,
+    attach_covers,
+    display_title,
+)
 from kagari.textutil import truncate
 
 log = logging.getLogger(__name__)
 
 WINNER = "🏆"
-GALLERY_URL = "https://anilist.co"  # embeds sharing one link are shown as a single card
 
 Media = dict[str, Any]
 
@@ -90,17 +96,7 @@ def build_compare_embeds(first: Media, second: Media) -> list[discord.Embed]:
         )
     main.set_footer(text=f"{WINNER} marks the higher value · Data from AniList")
 
-    covers = [
-        c["large"]
-        for c in ((m.get("coverImage") or {} for m in (first, second)))
-        if isinstance(c.get("large"), str) and c["large"]
-    ]
-    embeds = [main]
-    if covers:
-        main.set_image(url=covers[0])
-    if len(covers) > 1:
-        embeds.append(discord.Embed(url=GALLERY_URL).set_image(url=covers[1]))
-    return embeds
+    return attach_covers(main, [(m.get("coverImage") or {}).get("large") for m in (first, second)])
 
 
 class CompareCog(commands.Cog):

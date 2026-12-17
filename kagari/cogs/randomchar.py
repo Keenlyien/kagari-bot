@@ -1,0 +1,137 @@
+"""/random-char — a random anime character from the 1,000 most favourited, with a Roll again button.
+
+The card is /character's card, so the voice actors and their other roles work the same way.
+"""
+
+import logging
+import random
+from typing import Any, Optional
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from kagari.anilist import RANDOM_CHARACTER_PAGES, AniListError, AniListNotFound
+from kagari.cogs.character import CharacterView
+from kagari.errors import describe_error
+
+log = logging.getLogger(__name__)
+
+MAX_TRIES = 3  # pages to try when a page has nothing new, or a character has vanished
+HEADER = "🎲 Random character"
+
+Json = dict[str, Any]
+
+
+class RollButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Roll again", emoji="🎲", style=discord.ButtonStyle.primary)
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.view.reroll(interaction)
+
+
+class RandomCharacterView(CharacterView):
+    """/character's card plus a Roll again button. `roll(seen)` finds the next character."""
+
+    COMMAND = "/random-char"
+
+    def __init__(self, anilist, owner_id: int, character: Json, roll, seen: set[int]):
+        self.roll = roll
+        self.seen = seen
+        super().__init__(anilist, owner_id, [], character)
+        self.seen.add(character["id"])
+
+    def _rebuild(self) -> None:
+        super()._rebuild()
+        self.add_item(RollButton())
+
+    def embed(self) -> discord.Embed:
+        embed = super().embed()
+        if self.in_search:  # still the rolled character, not one picked through Other roles
+            embed.set_author(name=HEADER)
+        return embed
+
+    async def pick_character(
+        self, interaction: discord.Interaction, character_id: int, *, via_matches: bool = True
+    ) -> None:
+        self.seen.add(character_id)
+        await super().pick_character(interaction, character_id, via_matches=via_matches)
+
+    async def reroll(self, interaction: discord.Interaction) -> None:
+        if self.busy:  # a second press while the first roll is still loading
+            await interaction.response.defer()
+            return
+        self.busy = True
+        try:
+            await interaction.response.defer()
+            try:
+                character = await self.roll(self.seen)
+            except AniListError as exc:
+                await interaction.followup.send(
+                    describe_error(exc) or "I couldn't roll another character.", ephemeral=True
+                )
+                return
+            if character is None:
+                await interaction.followup.send(
+                    "I couldn't find another character right now. Please try again.",
+                    ephemeral=True,
+                )
+                return
+            self.seen.add(character["id"])
+            self.in_search = True
+            self._show(character)
+            await self.load_voiced()
+            await interaction.edit_original_response(embed=self.embed(), view=self)
+        finally:
+            self.busy = False
+
+
+class RandomCharacterCog(commands.Cog):
+    def __init__(self, bot, rng: Optional[random.Random] = None):
+        self.bot = bot
+        self.rng = rng or random.Random()
+
+    async def roll(self, seen: set[int]) -> Optional[Json]:
+        """A random character from the top 1,000 by favourites, never one in `seen`.
+
+        A random page of 50 is asked for (AniList keeps each page for an hour), then one
+        character from it. None when nothing could be found after a few tries.
+        """
+        for _ in range(MAX_TRIES):
+            page = self.rng.randint(1, RANDOM_CHARACTER_PAGES)
+            candidates = [
+                c for c in await self.bot.anilist.popular_characters(page) if c["id"] not in seen
+            ]
+            if not candidates:
+                continue
+            chosen = self.rng.choice(candidates)
+            try:
+                return await self.bot.anilist.get_character(chosen["id"])
+            except AniListNotFound:
+                seen.add(chosen["id"])  # gone from AniList, or only adult-only roles left
+        return None
+
+    @app_commands.command(
+        name="random-char",
+        description="Meet a random anime character from the most loved ones",
+    )
+    @app_commands.checks.cooldown(1, 3.0, key=lambda i: i.user.id)
+    async def random_char(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        seen: set[int] = set()
+        character = await self.roll(seen)
+        if character is None:
+            await interaction.followup.send(
+                "I couldn't find a character right now. Please try again in a moment."
+            )
+            return
+        view = RandomCharacterView(
+            self.bot.anilist, interaction.user.id, character, self.roll, seen
+        )
+        await view.load_voiced()
+        view.message = await interaction.followup.send(embed=view.embed(), view=view, wait=True)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(RandomCharacterCog(bot))

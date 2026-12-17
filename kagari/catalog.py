@@ -420,6 +420,14 @@ class Catalog:
             and (not max_episodes or (e.episodes is not None and e.episodes <= max_episodes))
         ]
 
+    def comparable(self, metric: str) -> list[Entry]:
+        """Everything /higher-lower may use: a number to compare ("score" or "episodes"), at
+        least 1, for shows of the formats /recommend picks from."""
+        wanted = {"score": lambda e: e.score, "episodes": lambda e: e.episodes}.get(metric)
+        if wanted is None:
+            raise ValueError(f"unknown metric {metric!r}")
+        return [e for e in self._entries if e.format in RECOMMEND_FORMATS and (wanted(e) or 0) >= 1]
+
     def pick(
         self,
         *,

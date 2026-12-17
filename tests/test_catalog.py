@@ -539,3 +539,18 @@ def test_pick_reports_how_many_matched_and_skips_what_was_shown():
     assert (picked.id, total) == (7, 3)  # total counts the shown ones too
     assert c.pick(genre="Action", exclude={1, 3, 7}) == (None, 3)
     assert c.pick(genre="Horror") == (None, 0)
+
+
+def test_comparable_keeps_shows_with_a_usable_number_in_the_formats_recommend_uses():
+    c = catalog_of(
+        entry(1, "Scored", score=80, episodes=12, fmt="TV"),
+        entry(2, "No score", score=None, episodes=1, fmt="MOVIE"),
+        entry(3, "Zero score", score=0, episodes=0, fmt="OVA"),
+        entry(4, "Special", score=90, episodes=1, fmt="SPECIAL"),
+        entry(5, "Short", score=70, episodes=None, fmt="TV_SHORT"),
+        entry(6, "Web", score=60, episodes=6, fmt="ONA"),
+    )
+    assert ids(c.comparable("score")) == [1, 6]
+    assert ids(c.comparable("episodes")) == [1, 2, 6]
+    with pytest.raises(ValueError):
+        c.comparable("popularity")

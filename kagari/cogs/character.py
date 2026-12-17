@@ -331,6 +331,8 @@ class CharacterView(discord.ui.View):
     who ran the command can use the controls. Call `load_voiced()` once before sending the card.
     """
 
+    COMMAND = "/character"  # named in the message shown to anyone else who presses a control
+
     def __init__(self, anilist, owner_id: int, matches: list[Json], character: Json):
         super().__init__(timeout=MENU_TIMEOUT)
         self.anilist = anilist
@@ -400,7 +402,7 @@ class CharacterView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "These controls belong to whoever ran /character. Run it yourself to explore!",
+                f"These controls belong to whoever ran {self.COMMAND}. Run it yourself to explore!",
                 ephemeral=True,
             )
             return False

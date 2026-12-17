@@ -19,6 +19,11 @@ from kagari.anilist import (
 from tests import anilist_schema as schema
 from tests.conftest import FakeClock, FakeResponse, make_client, make_media
 
+TOP_QUERIES = [
+    anilist.build_top_query(genre=g, format=f, min_popularity=m)
+    for g, f, m in itertools.product([False, True], repeat=3)
+]
+
 
 def ok(data=None):
     return lambda q, v: data if data is not None else {"Media": make_media()}
@@ -37,6 +42,8 @@ def ok(data=None):
         anilist.Q_SEASON,
         anilist.Q_CHARACTER_SEARCH,
         anilist.Q_CHARACTER_BY_ID,
+        anilist.Q_CHARACTER_POPULAR,
+        *TOP_QUERIES,
         anilist.Q_STUDIO_SEARCH,
         anilist.Q_STUDIO_POPULAR,
         anilist.Q_STUDIO,
@@ -294,6 +301,8 @@ ALL_QUERIES = [
     anilist.Q_SEASON,
     anilist.Q_CHARACTER_SEARCH,
     anilist.Q_CHARACTER_BY_ID,
+    anilist.Q_CHARACTER_POPULAR,
+    *TOP_QUERIES,
     anilist.Q_STAFF_CHARACTERS,
     anilist.Q_MEDIA_BY_IDS,
     anilist.Q_STUDIO_SEARCH,
@@ -331,7 +340,11 @@ def test_query_arguments_and_enum_values_exist_in_the_anilist_schema(query):
     collector = _ArgumentCollector()
     visit(parse(query), collector)
 
-    character_query = query in (anilist.Q_CHARACTER_SEARCH, anilist.Q_CHARACTER_BY_ID)
+    character_query = query in (
+        anilist.Q_CHARACTER_SEARCH,
+        anilist.Q_CHARACTER_BY_ID,
+        anilist.Q_CHARACTER_POPULAR,
+    )
     # Under a character, `media` is Character.media, which has its own arguments.
     media_args = schema.MEDIA_ARGS | (schema.CHARACTER_MEDIA_ARGS if character_query else set())
     if query == anilist.Q_STUDIO:  # Studio.media has its own arguments too
@@ -792,3 +805,150 @@ async def test_popular_studios_wait_their_turn_behind_the_commands():
 def test_the_popular_studios_query_sorts_by_favourites_and_stays_in_the_schema():
     assert "sort: [FAVOURITES_DESC]" in anilist.Q_STUDIO_POPULAR
     assert "FAVOURITES_DESC" in schema.STUDIO_SORT
+
+
+# ---------------------------------------------------------------- /top and /random-char
+
+
+def test_the_top_query_only_declares_the_filters_in_use():
+    bare = anilist.build_top_query(genre=False, format=False, min_popularity=False)
+    assert "$genre" not in bare and "$format" not in bare and "$minPopularity" not in bare
+    assert "format_in: [TV, TV_SHORT, MOVIE, OVA, ONA]" in bare
+    full = anilist.build_top_query(genre=True, format=True, min_popularity=True)
+    assert "$genre: String" in full and "genre: $genre" in full
+    assert "$format: MediaFormat" in full and "format: $format" in full
+    assert "format_in" not in full  # a chosen format replaces the default list
+    assert "popularity_greater: $minPopularity" in full
+    for query in TOP_QUERIES:
+        assert "isAdult: false" in query and "type: ANIME" in query
+        assert f"perPage: {anilist.TOP_SIZE}" in query
+
+
+def test_the_top_and_random_character_queries_stay_in_the_anilist_schema():
+    for query in TOP_QUERIES:
+        assert _field_names(query) <= schema.QUERY_FIELD_NAMES | {"trending"}
+    assert _field_names(anilist.Q_CHARACTER_POPULAR) <= schema.CHARACTER_QUERY_FIELD_NAMES
+    assert set(anilist.TOP_SORTS.values()) <= schema.MEDIA_SORT
+    assert set(anilist.TOP_FORMATS) <= schema.MEDIA_FORMAT
+    assert set(anilist.TOP_SORTS) == {"SCORE", "POPULARITY", "TRENDING"}
+    assert "sort: [FAVOURITES_DESC]" in anilist.Q_CHARACTER_POPULAR
+    assert "trending" in anilist.TOP_FRAGMENT  # Media.trending, which the Trending order needs
+
+
+def _top_show(id, *, score=None, popularity=None, trending=None, adult=False):
+    return make_media(
+        id, averageScore=score, popularity=popularity, trending=trending, isAdult=adult
+    )
+
+
+async def test_top_asks_for_the_order_and_the_filters_and_returns_ten_at_most():
+    shows = [_top_show(i, score=50 + i, popularity=10000 + i) for i in range(1, 13)]
+    client, session, _ = make_client(lambda q, v: {"Page": {"media": shows}})
+    result = await client.top("SCORE", genre="Action", format="MOVIE")
+    assert len(result) == 10
+    assert [s["id"] for s in result] == list(range(12, 2, -1))
+    sent = session.calls[0]
+    assert sent["variables"] == {
+        "sort": ["SCORE_DESC"],
+        "genre": "Action",
+        "format": "MOVIE",
+        "minPopularity": anilist.TOP_MIN_POPULARITY,
+    }
+    assert "$genre" in sent["query"] and "$format" in sent["query"]
+
+
+async def test_top_by_popularity_or_trending_sends_no_popularity_floor():
+    client, session, _ = make_client(lambda q, v: {"Page": {"media": []}})
+    assert await client.top("POPULARITY") == []
+    assert await client.top("TRENDING") == []
+    assert session.calls[0]["variables"] == {"sort": ["POPULARITY_DESC"]}
+    assert session.calls[1]["variables"] == {"sort": ["TRENDING_DESC"]}
+    assert all("$minPopularity" not in c["query"] for c in session.calls)
+
+
+async def test_top_treats_an_unknown_order_as_score_and_ignores_an_unknown_format():
+    client, session, _ = make_client(lambda q, v: {"Page": {"media": []}})
+    await client.top("NONSENSE", format="SPECIAL")
+    variables = session.calls[0]["variables"]
+    assert variables["sort"] == ["SCORE_DESC"] and "format" not in variables
+
+
+async def test_top_drops_adult_and_odd_entries_and_orders_the_rest_itself():
+    page = {
+        "Page": {
+            "media": [
+                _top_show(1, score=90, popularity=100),
+                _top_show(2, score=95, popularity=100, adult=True),
+                _top_show(3, score=None, popularity=999),
+                None,
+                {"id": "x", "title": {}},
+                _top_show(4, score=90, popularity=500),
+            ]
+        }
+    }
+    client, _, _ = make_client(lambda q, v: page)
+    result = await client.top("SCORE")
+    assert [s["id"] for s in result] == [4, 1, 3]  # tie on 90 goes to the more popular show
+
+
+def test_order_top_by_each_sort():
+    shows = [
+        _top_show(1, score=80, popularity=300, trending=5),
+        _top_show(2, score=90, popularity=100, trending=50),
+        _top_show(3, score=None, popularity=200, trending=None),
+        _top_show(4, score=80, popularity=400, trending=5),
+    ]
+    ids = lambda sort: [s["id"] for s in anilist.order_top(shows, sort)]  # noqa: E731
+    assert ids("SCORE") == [2, 4, 1, 3]
+    assert ids("POPULARITY") == [4, 1, 3, 2]
+    assert ids("TRENDING") == [2, 4, 1, 3]  # tie on 5 goes to popularity; no trending last
+
+
+async def test_top_is_cached_for_an_hour_and_asks_again_per_order():
+    client, session, clock = make_client(lambda q, v: {"Page": {"media": []}})
+    await client.top("SCORE")
+    await client.top("SCORE")
+    assert len(session.calls) == 1
+    await client.top("POPULARITY")
+    assert len(session.calls) == 2
+    clock.advance(3601)
+    await client.top("SCORE")
+    assert len(session.calls) == 3
+
+
+def _popular_character(id, *, adult=False, nodes=True):
+    media = {"nodes": [{"id": 1, "isAdult": adult, "title": {"romaji": "X"}}] if nodes else []}
+    return {"id": id, "name": {"full": f"Char {id}"}, "favourites": 5, "media": media}
+
+
+async def test_popular_characters_returns_a_page_without_adult_or_homeless_characters():
+    page = {
+        "Page": {
+            "characters": [
+                _popular_character(1),
+                _popular_character(2, adult=True),
+                _popular_character(3, nodes=False),
+                None,
+                {"id": "x", "media": {"nodes": [{"id": 1, "isAdult": False}]}},
+                _popular_character(4),
+            ]
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    assert [c["id"] for c in await client.popular_characters(7)] == [1, 4]
+    assert session.calls[0]["variables"] == {"page": 7}
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.popular_characters(1) == []
+
+
+async def test_a_page_of_popular_characters_is_cached_for_an_hour():
+    page = {"Page": {"characters": [_popular_character(1)]}}
+    client, session, clock = make_client(lambda q, v: page)
+    await client.popular_characters(3)
+    await client.popular_characters(3)
+    assert len(session.calls) == 1
+    await client.popular_characters(4)
+    assert len(session.calls) == 2
+    clock.advance(3601)
+    await client.popular_characters(3)
+    assert len(session.calls) == 3

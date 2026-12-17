@@ -1,8 +1,9 @@
-"""The watchlist database: one small SQLite file (free, and built into Python).
+"""The bot's database: one small SQLite file (free, and built into Python).
 
-Each Discord user has their own list. Every call opens the file, does one thing in one
-transaction and closes it again, so there is nothing to start up or shut down, and a missing
-file or table is simply created. Calls run in a worker thread so they never block the bot.
+It holds each Discord user's watchlist and their best game streaks. Every call opens the file,
+does one thing in one transaction and closes it again, so there is nothing to start up or shut
+down, and a missing file or table is simply created. Calls run in a worker thread so they never
+block the bot.
 """
 
 import asyncio
@@ -24,6 +25,10 @@ STATUSES = (WATCHING, PLANNING, COMPLETED)  # the order lists are shown in
 MIN_RATING, MAX_RATING = 1, 10
 MAX_ITEMS = 500  # shows per person; stops one person filling the disk
 
+TRIVIA = "trivia"
+HIGHER_LOWER = "higher_lower"
+GAMES = (TRIVIA, HIGHER_LOWER)
+
 SCHEMA_VERSION = 1
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watchlist (
@@ -38,6 +43,15 @@ CREATE TABLE IF NOT EXISTS watchlist (
     PRIMARY KEY (user_id, anime_id),
     CHECK (rating IS NULL OR status = 'COMPLETED')
 );
+CREATE TABLE IF NOT EXISTS game_stats (
+    user_id     INTEGER NOT NULL,
+    game        TEXT    NOT NULL,
+    best_streak INTEGER NOT NULL DEFAULT 0 CHECK (best_streak >= 0),
+    correct     INTEGER NOT NULL DEFAULT 0 CHECK (correct >= 0),
+    played      INTEGER NOT NULL DEFAULT 0 CHECK (played >= 0),
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (user_id, game)
+);
 """
 _COLUMNS = "anime_id, title, year, status, rating"
 
@@ -47,6 +61,20 @@ class WatchlistUnavailable(BotUserError):
 
     def __init__(self) -> None:
         super().__init__("I couldn't read or save your watchlist right now. Please try again.")
+
+
+class StatsUnavailable(BotUserError):
+    """The game stats could not be read or written."""
+
+    def __init__(self) -> None:
+        super().__init__("I couldn't read or save your game stats right now. Please try again.")
+
+
+@dataclass(frozen=True)
+class GameStats:
+    best_streak: int
+    correct: int
+    played: int
 
 
 @dataclass(frozen=True)
@@ -67,7 +95,12 @@ def sort_key(item: WatchItem) -> tuple[int, str, int]:
     return (STATUSES.index(item.status), item.title.casefold(), item.anime_id)
 
 
-class WatchlistDB:
+class _SQLiteFile:
+    """What the watchlist and the game stats share: one file, one short transaction per call."""
+
+    _unavailable: Callable[[], BotUserError] = WatchlistUnavailable
+    _what = "Database"
+
     def __init__(self, path: Path, clock: Callable[[], float] = time.time, timeout: float = 5.0):
         self.path = Path(path)
         self._clock = clock
@@ -90,7 +123,7 @@ class WatchlistDB:
     def _transaction(self, work: Callable[..., Any], *args: Any) -> Any:
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")  # no one else can change the list mid-operation
+            conn.execute("BEGIN IMMEDIATE")  # no one else can change the file mid-operation
             result = work(conn, *args)
             conn.commit()
             return result
@@ -104,8 +137,13 @@ class WatchlistDB:
         try:
             return await asyncio.to_thread(self._transaction, work, *args)
         except (sqlite3.Error, OSError) as exc:
-            log.error("Watchlist database error (%s): %s", self.path, exc)
-            raise WatchlistUnavailable() from exc
+            log.error("%s error (%s): %s", self._what, self.path, exc)
+            raise self._unavailable() from exc
+
+
+class WatchlistDB(_SQLiteFile):
+    _unavailable = WatchlistUnavailable
+    _what = "Watchlist database"
 
     @staticmethod
     def _find(conn: sqlite3.Connection, user_id: int, anime_id: int) -> Optional[WatchItem]:
@@ -220,5 +258,62 @@ class WatchlistDB:
                     "DELETE FROM watchlist WHERE user_id = ? AND anime_id = ?", (user_id, anime_id)
                 )
             return item
+
+        return await self._run(work)
+
+
+class StatsDB(_SQLiteFile):
+    """Best streaks and totals per person and game (trivia, higher-lower).
+
+    Kept in the same file as the watchlist, so there is still just one file to back up.
+    """
+
+    _unavailable = StatsUnavailable
+    _what = "Game stats database"
+
+    async def record_round(self, user_id: int, game: str, *, correct: bool, streak: int) -> None:
+        """Count one answered round; `streak` is the person's streak after it (0 if wrong)."""
+        if game not in GAMES:
+            raise ValueError(f"unknown game {game!r}")
+        if streak < 0:
+            raise ValueError("streak cannot be negative")
+
+        def work(conn):
+            conn.execute(
+                "INSERT INTO game_stats (user_id, game, best_streak, correct, played, updated_at)"
+                " VALUES (?, ?, ?, ?, 1, ?)"
+                " ON CONFLICT (user_id, game) DO UPDATE SET"
+                " best_streak = MAX(best_streak, excluded.best_streak),"
+                " correct = correct + excluded.correct,"
+                " played = played + 1,"
+                " updated_at = excluded.updated_at",
+                (user_id, game, streak, 1 if correct else 0, int(self._clock())),
+            )
+
+        await self._run(work)
+
+    async def get(self, user_id: int, game: str) -> Optional[GameStats]:
+        """One person's stats for a game, or None if they have never played it."""
+
+        def work(conn):
+            row = conn.execute(
+                "SELECT best_streak, correct, played FROM game_stats"
+                " WHERE user_id = ? AND game = ?",
+                (user_id, game),
+            ).fetchone()
+            return GameStats(*row) if row else None
+
+        return await self._run(work)
+
+    async def top(self, game: str, limit: int = 10) -> list[tuple[int, GameStats]]:
+        """The best players of a game as (user id, stats): best streak, then most correct."""
+
+        def work(conn):
+            rows = conn.execute(
+                "SELECT user_id, best_streak, correct, played FROM game_stats WHERE game = ?"
+                " ORDER BY best_streak DESC, correct DESC, user_id ASC LIMIT ?",
+                (game, max(0, limit)),
+            ).fetchall()
+            return [(r[0], GameStats(*r[1:])) for r in rows]
 
         return await self._run(work)

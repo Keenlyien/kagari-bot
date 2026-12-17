@@ -11,8 +11,9 @@ from discord.ext import commands
 from discord.utils import escape_markdown
 
 from kagari.anilist import AniListError
+from kagari.db import TRIVIA
 from kagari.embeds import display_title, parse_color
-from kagari.errors import TriviaUnavailable, describe_error
+from kagari.errors import BotUserError, TriviaUnavailable, describe_error
 from kagari.textutil import redact_titles, strip_markup, truncate
 
 log = logging.getLogger(__name__)
@@ -201,6 +202,7 @@ class TriviaView(discord.ui.View):
             embed=result_embed(self.question, correct=correct, timed_out=False, streak=streak),
             view=self,
         )
+        await self.cog.save_round(self.owner_id, correct, streak[0])
 
     async def next_round(self, interaction: discord.Interaction) -> None:
         if self.advancing:  # a second click while the next question is still loading
@@ -234,6 +236,7 @@ class TriviaView(discord.ui.View):
                     embed=result_embed(self.question, correct=False, timed_out=True, streak=streak),
                     view=self,
                 )
+                await self.cog.save_round(self.owner_id, False, 0)
         except discord.HTTPException:
             pass
 
@@ -242,6 +245,13 @@ class TriviaCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.streaks = StreakTracker()
+
+    async def save_round(self, user_id: int, correct: bool, streak: int) -> None:
+        """Remember the answer. Runs after the reply is out; a failure never breaks a round."""
+        try:
+            await self.bot.stats.record_round(user_id, TRIVIA, correct=correct, streak=streak)
+        except BotUserError as exc:
+            log.warning("Could not save a trivia round for %s: %s", user_id, exc)
 
     async def new_round(self, owner_id: int) -> tuple[discord.Embed, TriviaView]:
         pages = list(range(1, POOL_PAGES + 1))

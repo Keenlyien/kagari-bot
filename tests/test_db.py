@@ -6,9 +6,15 @@ import pytest
 from kagari import db as db_module
 from kagari.db import (
     COMPLETED,
+    GAMES,
+    HIGHER_LOWER,
     PLANNING,
     SCHEMA_VERSION,
+    TRIVIA,
     WATCHING,
+    GameStats,
+    StatsDB,
+    StatsUnavailable,
     WatchItem,
     WatchlistDB,
     WatchlistUnavailable,
@@ -267,3 +273,79 @@ async def test_every_operation_takes_the_write_lock_so_changes_never_interleave(
         holder.rollback()
         holder.close()
     assert [i.anime_id for i in await WatchlistDB(path).items(1)] == [5]
+
+
+# ---------------------------------------------------------------- game stats
+
+
+@pytest.fixture
+def stats(tmp_path):
+    return StatsDB(tmp_path / "data" / "watchlist.db")
+
+
+async def test_nobody_has_stats_until_they_play(stats):
+    assert await stats.get(1, TRIVIA) is None
+    assert await stats.top(TRIVIA) == []
+
+
+async def test_rounds_add_up_and_the_best_streak_only_goes_up(stats):
+    await stats.record_round(1, TRIVIA, correct=True, streak=1)
+    assert await stats.get(1, TRIVIA) == GameStats(best_streak=1, correct=1, played=1)
+    await stats.record_round(1, TRIVIA, correct=True, streak=2)
+    await stats.record_round(1, TRIVIA, correct=True, streak=3)
+    await stats.record_round(1, TRIVIA, correct=False, streak=0)
+    await stats.record_round(1, TRIVIA, correct=True, streak=1)
+    assert await stats.get(1, TRIVIA) == GameStats(best_streak=3, correct=4, played=5)
+
+
+async def test_each_person_and_each_game_is_counted_separately(stats):
+    await stats.record_round(1, TRIVIA, correct=True, streak=4)
+    await stats.record_round(2, TRIVIA, correct=False, streak=0)
+    await stats.record_round(1, HIGHER_LOWER, correct=True, streak=1)
+    assert await stats.get(1, TRIVIA) == GameStats(4, 1, 1)
+    assert await stats.get(2, TRIVIA) == GameStats(0, 0, 1)
+    assert await stats.get(1, HIGHER_LOWER) == GameStats(1, 1, 1)
+    assert await stats.get(2, HIGHER_LOWER) is None
+
+
+async def test_top_lists_the_best_streaks_then_most_correct_then_lowest_id(stats):
+    for user, streak, rounds in ((5, 3, 1), (2, 7, 1), (9, 3, 4), (1, 3, 4), (4, 0, 2)):
+        for n in range(rounds):
+            await stats.record_round(user, TRIVIA, correct=True, streak=streak if n == 0 else 1)
+    await stats.record_round(8, HIGHER_LOWER, correct=True, streak=99)  # another game
+    top = await stats.top(TRIVIA)
+    assert [user for user, _ in top] == [2, 1, 9, 5, 4]
+    assert top[0][1] == GameStats(best_streak=7, correct=1, played=1)
+    assert [user for user, _ in await stats.top(TRIVIA, limit=2)] == [2, 1]
+    assert await stats.top(TRIVIA, limit=0) == []
+    assert [user for user, _ in await stats.top(HIGHER_LOWER)] == [8]
+
+
+async def test_stats_share_the_watchlist_file_and_both_survive_a_restart(tmp_path):
+    path = tmp_path / "watchlist.db"
+    await WatchlistDB(path).add(1, 5, "Frieren", 2023, WATCHING)
+    await StatsDB(path).record_round(1, TRIVIA, correct=True, streak=2)
+    assert [i.anime_id for i in await WatchlistDB(path).items(1)] == [5]
+    assert await StatsDB(path).get(1, TRIVIA) == GameStats(2, 1, 1)
+
+
+async def test_unknown_games_and_negative_streaks_are_refused(stats):
+    with pytest.raises(ValueError):
+        await stats.record_round(1, "chess", correct=True, streak=1)
+    with pytest.raises(ValueError):
+        await stats.record_round(1, TRIVIA, correct=True, streak=-1)
+    assert GAMES == (TRIVIA, HIGHER_LOWER)
+
+
+async def test_a_broken_stats_file_gives_a_friendly_error(tmp_path):
+    path = tmp_path / "watchlist.db"
+    path.write_bytes(b"this is not a database" * 100)
+    stats = StatsDB(path)
+    for call in (
+        stats.get(1, TRIVIA),
+        stats.top(TRIVIA),
+        stats.record_round(1, TRIVIA, correct=True, streak=1),
+    ):
+        with pytest.raises(StatsUnavailable) as caught:
+            await call
+        assert "game stats" in describe_error(caught.value)
