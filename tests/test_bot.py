@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from dataclasses import replace
@@ -54,6 +55,9 @@ async def test_all_commands_register_and_meet_discords_rules(bot):
         "top",
         "random-char",
         "higher-lower",
+        "guess-character",
+        "profile",
+        "leaderboard",
     }
     group = next(c for c in bot.tree.get_commands() if c.name == "watchlist")
     assert 1 <= len(group.description) <= 100 and len(group.commands) <= 25
@@ -117,6 +121,17 @@ async def test_command_parameters_are_declared_as_intended(bot):
     higher_lower = {p.name: p for p in commands["higher-lower"].parameters}
     assert list(higher_lower) == ["metric"] and not higher_lower["metric"].required
     assert [c.value for c in higher_lower["metric"].choices] == ["score", "episodes"]
+    assert list(commands["guess-character"].parameters) == []
+    profile = {p.name: p for p in commands["profile"].parameters}
+    assert list(profile) == ["user"] and not profile["user"].required
+    board = {p.name: p for p in commands["leaderboard"].parameters}
+    assert list(board) == ["game"] and not board["game"].required
+    assert [c.value for c in board["game"].choices] == ["trivia", "higher_lower", "guess_character"]
+    assert [c.name for c in board["game"].choices] == [
+        "Trivia",
+        "Higher or lower",
+        "Guess the character",
+    ]
 
 
 async def test_rate_limit_errors_are_explained_to_the_user(bot):
@@ -203,6 +218,9 @@ async def test_setup_hook_wires_everything_up_and_close_releases_the_session(set
             "top",
             "random-char",
             "higher-lower",
+            "guess-character",
+            "profile",
+            "leaderboard",
         }
         assert bot.tree.on_error == bot.on_app_command_error
         bot._sync_commands.assert_awaited_once()
@@ -229,3 +247,52 @@ async def test_start_up_check_logs_ok_or_a_warning_with_the_next_step(settings, 
         await bot._check_anilist()
     assert "python -m kagari.check frieren" in caplog.text
     assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+async def test_the_saved_character_list_is_loaded_at_start_and_its_builder_stopped_on_close(
+    settings,
+):
+    from kagari.characterpool import CharacterPool
+
+    saved = CharacterPool(settings.data_dir / "characters.json")
+    saved.ids, saved.complete = [5, 6, 7], True
+    saved.save()
+
+    bot = KagariBot(settings)
+    bot._sync_commands = AsyncMock()
+    assert bot.characters.path == settings.data_dir / "characters.json"
+    await bot.setup_hook()
+    assert bot.characters.ids == [5, 6, 7] and bot.characters.complete
+
+    started = asyncio.Event()
+
+    async def fake_maintain(client):
+        started.set()
+        await asyncio.sleep(3600)
+
+    bot.characters.maintain = fake_maintain
+    bot.catalog.maintain = fake_maintain
+    bot._check_anilist = AsyncMock()  # no real network in tests
+    await bot.on_ready()
+    await asyncio.wait_for(started.wait(), 1)
+    task = bot._characters_task
+    assert task is not None and not task.done()
+    await bot.on_ready()  # a reconnect must not start a second builder
+    assert bot._characters_task is task
+    await bot.close()
+    await asyncio.sleep(0)
+    assert task.cancelled()
+
+
+async def test_a_crash_of_the_character_builder_is_logged_and_does_not_stop_the_bot(
+    settings, caplog
+):
+    bot = KagariBot(settings)
+
+    async def broken(client):
+        raise RuntimeError("boom")
+
+    bot.characters.maintain = broken
+    with caplog.at_level(logging.ERROR):
+        await bot._maintain_characters()
+    assert "character list builder crashed" in caplog.text

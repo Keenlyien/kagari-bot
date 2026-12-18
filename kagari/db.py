@@ -27,7 +27,8 @@ MAX_ITEMS = 500  # shows per person; stops one person filling the disk
 
 TRIVIA = "trivia"
 HIGHER_LOWER = "higher_lower"
-GAMES = (TRIVIA, HIGHER_LOWER)
+GUESS_CHARACTER = "guess_character"
+GAMES = (TRIVIA, HIGHER_LOWER, GUESS_CHARACTER)
 
 SCHEMA_VERSION = 1
 _SCHEMA = """
@@ -305,15 +306,45 @@ class StatsDB(_SQLiteFile):
 
         return await self._run(work)
 
-    async def top(self, game: str, limit: int = 10) -> list[tuple[int, GameStats]]:
-        """The best players of a game as (user id, stats): best streak, then most correct."""
+    async def top(
+        self, game: str, limit: int = 10, min_streak: int = 0
+    ) -> list[tuple[int, GameStats]]:
+        """The best players of a game as (user id, stats): best streak, then most correct.
+
+        Only people whose best streak is at least `min_streak`.
+        """
 
         def work(conn):
             rows = conn.execute(
-                "SELECT user_id, best_streak, correct, played FROM game_stats WHERE game = ?"
+                "SELECT user_id, best_streak, correct, played FROM game_stats"
+                " WHERE game = ? AND best_streak >= ?"
                 " ORDER BY best_streak DESC, correct DESC, user_id ASC LIMIT ?",
-                (game, max(0, limit)),
+                (game, min_streak, max(0, limit)),
             ).fetchall()
             return [(r[0], GameStats(*r[1:])) for r in rows]
+
+        return await self._run(work)
+
+    async def rank(self, user_id: int, game: str, min_streak: int = 1) -> Optional[tuple[int, int]]:
+        """(place, number of ranked players) in the order `top` uses, or None if not ranked."""
+
+        def work(conn):
+            mine = conn.execute(
+                "SELECT best_streak, correct FROM game_stats WHERE user_id = ? AND game = ?",
+                (user_id, game),
+            ).fetchone()
+            if mine is None or mine[0] < min_streak:
+                return None
+            ahead = conn.execute(
+                "SELECT COUNT(*) FROM game_stats WHERE game = ? AND best_streak >= ? AND ("
+                " best_streak > ? OR (best_streak = ? AND (correct > ?"
+                " OR (correct = ? AND user_id < ?))))",
+                (game, min_streak, mine[0], mine[0], mine[1], mine[1], user_id),
+            ).fetchone()[0]
+            total = conn.execute(
+                "SELECT COUNT(*) FROM game_stats WHERE game = ? AND best_streak >= ?",
+                (game, min_streak),
+            ).fetchone()[0]
+            return ahead + 1, total
 
         return await self._run(work)

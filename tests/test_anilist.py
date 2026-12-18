@@ -952,3 +952,55 @@ async def test_a_page_of_popular_characters_is_cached_for_an_hour():
     clock.advance(3601)
     await client.popular_characters(3)
     assert len(session.calls) == 3
+
+
+async def test_character_page_reads_the_characters_and_whether_more_follow():
+    def person(id, adult=False):
+        return {"id": id, "media": {"nodes": [{"id": id, "isAdult": adult}]}}
+
+    page = {
+        "Page": {
+            "pageInfo": {"hasNextPage": True},
+            "characters": [person(1), person(2, adult=True), None, person(3)],
+        }
+    }
+    client, session, _ = make_client(lambda q, v: page)
+    characters, more = await client.character_page(7)
+    assert [c["id"] for c in characters] == [1, 3] and more is True  # adult-only one dropped
+    assert session.calls[0]["variables"] == {"page": 7}
+
+    client, _, _ = make_client(
+        lambda q, v: {"Page": {"pageInfo": {"hasNextPage": False}, "characters": []}}
+    )
+    assert await client.character_page(1) == ([], False)
+    client, _, _ = make_client(lambda q, v: {"Page": None})
+    assert await client.character_page(1) == ([], False)
+
+
+async def test_character_pages_wait_their_turn_behind_the_commands():
+    client, _, _ = make_client(
+        lambda q, v: {"Page": {"pageInfo": {"hasNextPage": True}, "characters": []}},
+        max_per_minute=10,
+    )
+    for n in range(6):  # low-priority share is 60% of 10
+        await client.query("query { x }", {"n": n}, ttl=0)
+    with pytest.raises(AniListRateLimited):
+        await client.character_page(1)
+
+
+async def test_the_background_character_pages_are_not_cached():
+    calls = []
+
+    def handler(query, variables):
+        calls.append(variables["page"])
+        return {"Page": {"pageInfo": {"hasNextPage": True}, "characters": []}}
+
+    client, _, clock = make_client(handler)
+    await client.character_page(2)
+    clock.advance(5)
+    await client.character_page(2)
+    assert calls == [2, 2]  # the background list always asks again
+
+
+def test_the_character_lookup_asks_for_nicknames_so_guess_character_can_hide_them():
+    assert "name { full native alternative }" in anilist.Q_CHARACTER_BY_ID

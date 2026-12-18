@@ -248,7 +248,7 @@ query ($id: Int) {
     siteUrl
     favourites
     description(asHtml: false)
-    name { full native }
+    name { full native alternative }
     image { large }
     media(type: ANIME, sort: [POPULARITY_DESC], perPage: 25) {
       edges {
@@ -299,10 +299,12 @@ fragment TopFields on Media {
 """
 
 # One page of the most favourited characters, with their single most popular anime (as in
-# Q_CHARACTER_SEARCH, to tell apart namesakes and drop adult-only ones). /random-char rolls a page.
+# Q_CHARACTER_SEARCH, to tell apart namesakes and drop adult-only ones). /random-char uses it to
+# build its local list of 5,000 (and, until that is built, rolls a page of the top 1,000).
 Q_CHARACTER_POPULAR = """
 query ($page: Int) {
   Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
     characters(sort: [FAVOURITES_DESC]) {
       id
       name { full }
@@ -927,6 +929,14 @@ class AniListClient:
         """One page (50 at most) of the most favourited characters. Adult-only ones are left out."""
         data = await self.query(Q_CHARACTER_POPULAR, {"page": page}, ttl=3600)
         return [c for c in _page_items(data, "characters") if _has_open_anime_role(c)]
+
+    async def character_page(self, page: int) -> tuple[list[Json], bool]:
+        """One page of the most favourited characters (adult-only ones removed) and whether more
+        follow. Low priority and not cached: it is for the background list, not for a command."""
+        data = await self.query(Q_CHARACTER_POPULAR, {"page": page}, ttl=1, low_priority=True)
+        block = data.get("Page") or {}
+        characters = [c for c in _page_items(data, "characters") if _has_open_anime_role(c)]
+        return characters, bool((block.get("pageInfo") or {}).get("hasNextPage"))
 
     async def popular_media(self, page: int) -> list[Json]:
         data = await self.query(Q_POPULAR, {"page": page}, ttl=3600)

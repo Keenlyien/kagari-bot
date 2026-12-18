@@ -99,6 +99,7 @@ CHARACTER_QUERY_FIELD_NAMES = {
     "Page", "characters", "Character", "id", "siteUrl", "name", "full", "native", "alternative",
     "favourites", "description", "image", "large", "media", "nodes", "edges", "characterRole",
     "node", "title", "romaji", "english", "seasonYear", "isAdult", "format", "voiceActors",
+    "pageInfo", "hasNextPage",
 }  # fmt: skip
 
 # Every field name the voice-actor query selects (Staff, Staff.characters, CharacterEdge, Media).

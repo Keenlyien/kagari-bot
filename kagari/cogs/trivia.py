@@ -35,6 +35,11 @@ class Question:
     color: int
     clue: str
     options: list[tuple[int, str]]  # (media id, button label)
+    # /guess-character reuses the round: only these words differ
+    heading: str = "🎯 Guess the anime"
+    prompt: str = "Which anime is this?"
+    command: str = "/trivia"
+    detail: Optional[str] = None  # shown under the answer, e.g. the show a character is from
 
 
 def _label(media: dict) -> str:
@@ -110,8 +115,8 @@ def question_embed(question: Question, streak: tuple[int, int]) -> discord.Embed
         if line.strip()
     )
     embed = discord.Embed(
-        title="🎯 Guess the anime",
-        description=f"{clue}\n\nWhich anime is this?",
+        title=question.heading,
+        description=f"{clue}\n\n{question.prompt}",
         color=0x5865F2,
     )
     embed.set_footer(text=f"Streak: {streak[0]} · Best: {streak[1]} · {ROUND_SECONDS}s to answer")
@@ -130,7 +135,7 @@ def result_embed(
         heading = "❌ Not quite!"
     embed = discord.Embed(
         title=heading,
-        description=f"It was **{name}**.",
+        description=f"It was **{name}**." + (f"\n{question.detail}" if question.detail else ""),
         url=question.answer_url or None,
         color=0x57F287 if correct else 0xED4245,
     )
@@ -175,7 +180,8 @@ class TriviaView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "That's someone else's round. Start your own with /trivia!", ephemeral=True
+                f"That's someone else's round. Start your own with {self.question.command}!",
+                ephemeral=True,
             )
             return False
         return True

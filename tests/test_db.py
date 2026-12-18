@@ -7,6 +7,7 @@ from kagari import db as db_module
 from kagari.db import (
     COMPLETED,
     GAMES,
+    GUESS_CHARACTER,
     HIGHER_LOWER,
     PLANNING,
     SCHEMA_VERSION,
@@ -334,7 +335,7 @@ async def test_unknown_games_and_negative_streaks_are_refused(stats):
         await stats.record_round(1, "chess", correct=True, streak=1)
     with pytest.raises(ValueError):
         await stats.record_round(1, TRIVIA, correct=True, streak=-1)
-    assert GAMES == (TRIVIA, HIGHER_LOWER)
+    assert GAMES == (TRIVIA, HIGHER_LOWER, GUESS_CHARACTER)
 
 
 async def test_a_broken_stats_file_gives_a_friendly_error(tmp_path):
@@ -349,3 +350,41 @@ async def test_a_broken_stats_file_gives_a_friendly_error(tmp_path):
         with pytest.raises(StatsUnavailable) as caught:
             await call
         assert "game stats" in describe_error(caught.value)
+
+
+async def test_top_can_leave_out_people_without_a_streak(stats):
+    await stats.record_round(1, TRIVIA, correct=False, streak=0)
+    await stats.record_round(2, TRIVIA, correct=True, streak=1)
+    assert [u for u, _ in await stats.top(TRIVIA)] == [2, 1]
+    assert [u for u, _ in await stats.top(TRIVIA, min_streak=1)] == [2]
+    assert await stats.top(TRIVIA, min_streak=5) == []
+
+
+async def test_rank_follows_the_same_order_as_top(stats):
+    rounds = {1: [(True, 1), (True, 2)], 2: [(True, 1), (True, 2), (True, 3)]}
+    rounds[3] = [(True, 1), (True, 2)]  # same streak as 1, but also a later miss
+    rounds[3] += [(False, 0), (True, 1)]
+    for user, results in rounds.items():
+        for correct, streak in results:
+            await stats.record_round(user, TRIVIA, correct=correct, streak=streak)
+    await stats.record_round(4, TRIVIA, correct=False, streak=0)
+    order = [u for u, _ in await stats.top(TRIVIA, min_streak=1)]
+    assert order == [2, 3, 1]
+    for place, user in enumerate(order, start=1):
+        assert await stats.rank(user, TRIVIA) == (place, 3)
+
+
+async def test_rank_is_none_for_unranked_people_and_other_games(stats):
+    await stats.record_round(1, TRIVIA, correct=True, streak=1)
+    await stats.record_round(2, TRIVIA, correct=False, streak=0)
+    assert await stats.rank(2, TRIVIA) is None  # no streak yet
+    assert await stats.rank(3, TRIVIA) is None  # never played
+    assert await stats.rank(1, HIGHER_LOWER) is None  # other game
+    assert await stats.rank(2, TRIVIA, min_streak=0) == (2, 2)
+
+
+async def test_ties_are_broken_by_user_id_so_every_place_is_different(stats):
+    for user in (5, 4):
+        await stats.record_round(user, TRIVIA, correct=True, streak=2)
+    assert await stats.rank(4, TRIVIA) == (1, 2)
+    assert await stats.rank(5, TRIVIA) == (2, 2)

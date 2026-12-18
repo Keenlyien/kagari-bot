@@ -12,6 +12,7 @@ from discord.ext import commands
 
 from kagari.anilist import AniListClient
 from kagari.catalog import Catalog
+from kagari.characterpool import CharacterPool
 from kagari.check import check_suggestions
 from kagari.config import Settings
 from kagari.db import StatsDB, WatchlistDB
@@ -32,6 +33,9 @@ EXTENSIONS = (
     "kagari.cogs.top",
     "kagari.cogs.randomchar",
     "kagari.cogs.higherlower",
+    "kagari.cogs.guesscharacter",
+    "kagari.cogs.profile",
+    "kagari.cogs.leaderboard",
 )
 
 
@@ -47,10 +51,12 @@ class KagariBot(commands.Bot):
         self.session: Optional[aiohttp.ClientSession] = None
         self.anilist: Optional[AniListClient] = None
         self.catalog = Catalog(settings.data_dir / "catalog.json")
+        self.characters = CharacterPool(settings.data_dir / "characters.json")
         self.watchlist = WatchlistDB(settings.data_dir / "watchlist.db")
         self.stats = StatsDB(settings.data_dir / "watchlist.db")  # same file: one thing to back up
         self._anilist_check: Optional[asyncio.Task] = None
         self._catalog_task: Optional[asyncio.Task] = None
+        self._characters_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession()
@@ -58,6 +64,7 @@ class KagariBot(commands.Bot):
             self.session, max_per_minute=self.settings.anilist_max_per_minute
         )
         self.catalog.load()  # the saved title list, if there is one: usable right away
+        self.characters.load()  # likewise the saved character list
         for extension in EXTENSIONS:
             await self.load_extension(extension)
         self.tree.on_error = self.on_app_command_error
@@ -87,6 +94,8 @@ class KagariBot(commands.Bot):
             self._anilist_check = asyncio.create_task(self._check_anilist())
         if self._catalog_task is None and self.anilist is not None:
             self._catalog_task = asyncio.create_task(self._maintain_catalog())
+        if self._characters_task is None and self.anilist is not None:
+            self._characters_task = asyncio.create_task(self._maintain_characters())
 
     async def _check_anilist(self) -> None:
         """Log whether AniList answers, and open the connection before the first user needs it."""
@@ -111,8 +120,17 @@ class KagariBot(commands.Bot):
         except Exception:
             log.exception("The title list builder crashed; suggestions use AniList's search only.")
 
+    async def _maintain_characters(self) -> None:
+        """Build the character list in the background (refreshed weekly). Never stops the bot."""
+        try:
+            await self.characters.maintain(self.anilist)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("The character list builder crashed; /random-char uses the top 1,000.")
+
     async def close(self) -> None:
-        for task in (self._anilist_check, self._catalog_task):
+        for task in (self._anilist_check, self._catalog_task, self._characters_task):
             if task is not None:
                 task.cancel()
         if self.session is not None:

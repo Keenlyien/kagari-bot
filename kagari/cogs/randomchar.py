@@ -1,8 +1,14 @@
-"""/random-char — a random anime character from the 1,000 most favourited, with a Roll again button.
+"""/random-char — a random anime character, with a Roll again button.
+
+Each command draws its own random 1,000 from the bot's local list of the 5,000 most favourited
+characters, and every Roll again of that message picks from those 1,000 only. The next command
+draws a new 1,000 (some may repeat). Until the local list is built (the first ten minutes after
+the very first start), the command rolls from the top 1,000 instead.
 
 The card is /character's card, so the voice actors and their other roles work the same way.
 """
 
+import functools
 import logging
 import random
 from typing import Any, Optional
@@ -12,6 +18,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from kagari.anilist import RANDOM_CHARACTER_PAGES, AniListError, AniListNotFound
+from kagari.characterpool import DECK_SIZE
 from kagari.cogs.character import CharacterView
 from kagari.errors import describe_error
 
@@ -92,7 +99,41 @@ class RandomCharacterCog(commands.Cog):
         self.bot = bot
         self.rng = rng or random.Random()
 
-    async def roll(self, seen: set[int]) -> Optional[Json]:
+    def new_deck(self) -> Optional[list[int]]:
+        """A fresh random 1,000 of the 5,000 (None while the local list is not built yet)."""
+        pool = getattr(self.bot, "characters", None)
+        if pool is None or not pool.ready:
+            return None
+        return pool.draw(DECK_SIZE, self.rng)
+
+    async def roll(self, seen: set[int], deck: Optional[list[int]] = None) -> Optional[Json]:
+        """The next character, never one in `seen`. None when nothing could be found.
+
+        With a `deck` (this command's 1,000), the next unseen id is taken from it. When it is used
+        up, a new random 1,000 is drawn and the message starts afresh. Without a deck the top
+        1,000 are used instead (see `roll_from_top`).
+        """
+        if deck is None:
+            return await self.roll_from_top(seen)
+        failures = 0
+        while failures < MAX_TRIES:
+            if not deck:
+                fresh = self.new_deck()
+                if not fresh:
+                    return None
+                deck.extend(fresh)
+                seen.clear()  # a new set, so everyone in it may come up again
+            character_id = deck.pop()
+            if character_id in seen:  # opened through a voice actor's Other roles
+                continue
+            try:
+                return await self.bot.anilist.get_character(character_id)
+            except AniListNotFound:
+                seen.add(character_id)  # gone from AniList, or only adult-only roles left
+                failures += 1
+        return None
+
+    async def roll_from_top(self, seen: set[int]) -> Optional[Json]:
         """A random character from the top 1,000 by favourites, never one in `seen`.
 
         A random page of 50 is asked for (AniList keeps each page for an hour), then one
@@ -120,15 +161,15 @@ class RandomCharacterCog(commands.Cog):
     async def random_char(self, interaction: discord.Interaction):
         await interaction.response.defer()
         seen: set[int] = set()
-        character = await self.roll(seen)
+        deck = self.new_deck()  # this command's own random 1,000; None until the list is built
+        roll = functools.partial(self.roll, deck=deck)
+        character = await roll(seen)
         if character is None:
             await interaction.followup.send(
                 "I couldn't find a character right now. Please try again in a moment."
             )
             return
-        view = RandomCharacterView(
-            self.bot.anilist, interaction.user.id, character, self.roll, seen
-        )
+        view = RandomCharacterView(self.bot.anilist, interaction.user.id, character, roll, seen)
         await view.load_voiced()
         view.message = await interaction.followup.send(embed=view.embed(), view=view, wait=True)
 

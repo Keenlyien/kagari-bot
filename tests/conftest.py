@@ -10,6 +10,7 @@ import pytest
 
 from kagari.anilist import AniListClient
 from kagari.catalog import Catalog
+from kagari.characterpool import CharacterPool
 from kagari.config import Settings
 from kagari.db import StatsDB, WatchlistDB
 
@@ -143,12 +144,15 @@ def make_client(handler, *, clock=None, max_per_minute=25):
     return client, session, clock
 
 
-def make_bot(client, settings, catalog=None, session=None, watchlist=None, stats=None):
+def make_bot(
+    client, settings, catalog=None, session=None, watchlist=None, stats=None, characters=None
+):
     """The few attributes the cogs use from the real bot."""
     return SimpleNamespace(
         anilist=client,
         settings=settings,
         catalog=catalog if catalog is not None else Catalog(),
+        characters=characters if characters is not None else CharacterPool(),
         session=session,
         watchlist=watchlist or WatchlistDB(settings.data_dir / "watchlist.db"),
         stats=stats or StatsDB(settings.data_dir / "watchlist.db"),
