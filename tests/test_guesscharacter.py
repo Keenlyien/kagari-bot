@@ -10,6 +10,8 @@ from kagari.cogs.guesscharacter import (
     hidden_names,
     hidden_titles,
     make_clue,
+    redact_spellings,
+    spelling_pattern,
 )
 from kagari.cogs.trivia import MAX_CLUE_CHARS, MIN_CLUE_CHARS, OPTIONS
 from kagari.db import GUESS_CHARACTER, TRIVIA, GameStats, StatsUnavailable
@@ -167,15 +169,18 @@ async def test_rounds_differ_and_do_not_always_pick_the_most_popular(settings):
     assert len(answers) > 8 and max(answers) > 100
 
 
-class Scripted(random.Random):
+class Scripted:
     """Picks the given ids one after the other, like a draw that happens to hit them."""
 
     def __init__(self, picks):
-        super().__init__(1)
         self.picks = iter(picks)
+        self._rng = random.Random(1)
 
     def choice(self, seq):
         return next(self.picks)
+
+    def shuffle(self, items):
+        self._rng.shuffle(items)
 
 
 async def test_a_vanished_character_is_skipped(settings):
@@ -303,3 +308,67 @@ def test_every_button_label_fits_even_when_all_the_names_are_long():
     pool.names = {i: f"{'N' * 200}{i}" for i in pool.ids}
     q = build_question(character(5, "Y" * 200), pool, random.Random(1))
     assert len(q.options) == 4 and all(len(label) <= 80 for _, label in q.options)
+
+
+# ---------------------------------------------------------------- other spellings of a name
+
+
+def test_a_bio_that_spells_the_name_differently_is_still_hidden():
+    """The real giveaway: the name is Sentarou, the bio says Sentaro."""
+    text = (
+        "Sentaro is a wild 1st-year high school student who meets Kaoru at Higashi High School. "
+        "Sentaro's strength is prodigious and everyone fears Sentarou, even the teachers."
+    )
+    clue = make_clue(character(5, "Sentarou Kawabuchi", description=text))
+    assert "sentaro" not in clue.lower() and "sentarou" not in clue.lower()
+    assert clue.count("▢▢▢") >= 3 and "Kaoru" in clue and "wild 1st-year" in clue
+
+
+@pytest.mark.parametrize(
+    ("name", "written"),
+    [
+        ("Sentarou", "Sentaro"),
+        ("Sentaro", "Sentarou"),
+        ("Sentarou", "Sentarō"),
+        ("Shūichi", "Shuuichi"),
+        ("Shuuichi", "Shuichi"),
+        ("Shuichi", "Shūichi"),
+        ("Yuuki", "Yuki"),
+        ("Ryouta", "Ryota"),
+        ("Ootori", "Otori"),
+        ("Jouji", "Johji"),
+        ("Johji", "Jouji"),
+        ("Keekichi", "Kekichi"),
+        ("Kekichi", "Keekichi"),
+        ("Haruka", "Haruuka"),
+        ("Kaoru", "KAORU"),
+    ],
+)
+def test_the_usual_romanization_variants_are_masked(name, written):
+    assert redact_spellings(f"They call {written} the best.", [name]) == "They call ▢▢▢ the best."
+
+
+def test_other_words_and_short_names_are_left_alone():
+    text = "Rain falls on a ran-down inn; Ai and Rem walk on."
+    assert redact_spellings(text, ["Ran"]) == "Rain falls on a ▢▢▢-down inn; Ai and Rem walk on."
+    assert redact_spellings(text, ["Ai", " ", ""]) == text  # under three letters: not masked
+    assert redact_spellings("Sentarous", ["Sentarou"]) == "Sentarous"  # whole words only
+
+
+def test_a_possessive_or_punctuation_does_not_hide_the_name():
+    text = "Sentaro's friend asked: where is Sentaro? (Sentaro!)"
+    assert redact_spellings(text, ["Sentarou"]) == "▢▢▢'s friend asked: where is ▢▢▢? (▢▢▢!)"
+
+
+def test_spelling_patterns_ignore_case_and_accents():
+    assert (
+        spelling_pattern("Shūichi") == spelling_pattern("SHUUICHI") == spelling_pattern("shuichi")
+    )
+
+
+def test_the_first_name_alone_in_a_different_spelling_is_hidden_in_a_real_round():
+    text = "Kawabuchi-kun, called Sentaro by his friends, is gentle. " + BIO
+    q = build_question(
+        character(5, "Sentarou Kawabuchi", description=text), make_pool(), random.Random(1)
+    )
+    assert "Sentaro" not in q.clue and "Kawabuchi" not in q.clue

@@ -8,6 +8,7 @@ answers are other names from the same list, so a round costs one AniList request
 import logging
 import random
 import re
+import unicodedata
 from typing import Any, Optional
 
 import discord
@@ -29,7 +30,7 @@ from kagari.cogs.trivia import (
 )
 from kagari.db import GUESS_CHARACTER
 from kagari.errors import BotUserError, TriviaUnavailable
-from kagari.textutil import redact_titles, truncate
+from kagari.textutil import MASK, redact_titles, truncate
 
 log = logging.getLogger(__name__)
 
@@ -58,13 +59,55 @@ def hidden_titles(character: Json) -> list[str]:
     return [t for t in titles if isinstance(t, str) and t.strip()]
 
 
+_LONG_VOWELS = (
+    ("ou", "o"),
+    ("oo", "o"),
+    ("oh", "o"),
+    ("uu", "u"),
+    ("aa", "a"),
+    ("ii", "i"),
+    ("ee", "e"),
+)
+_VOWEL_PATTERNS = {  # a vowel as written plain, doubled, or with a macron
+    "o": "(?:o(?:u|o|h)?|ō)",
+    "u": "(?:u{1,2}|ū)",
+    "a": "(?:a{1,2}|ā)",
+    "i": "(?:i{1,2}|ī)",
+    "e": "(?:e{1,2}|ē)",
+}
+
+
+def spelling_pattern(name: str) -> str:
+    """A regex for `name` in any common romanization: "Sentarou", "Sentaro" and "Sentarō" all match.
+
+    AniList spells a name one way and a bio often another (long vowels written ou / o / ō, uu / u).
+    """
+    plain = "".join(
+        c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c)
+    )
+    for long, short in _LONG_VOWELS:
+        plain = plain.replace(long, short)
+    return "".join(_VOWEL_PATTERNS.get(c) or re.escape(c) for c in plain)
+
+
+def redact_spellings(text: str, names: list[str]) -> str:
+    """Mask every spelling variant of the given names (whole words only)."""
+    patterns = sorted({spelling_pattern(n) for n in names if len(n.strip()) >= MIN_NAME_PART})
+    if not patterns:
+        return text
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(patterns) + r")(?!\w)", re.IGNORECASE)
+    return pattern.sub(MASK, text)
+
+
 def make_clue(character: Json) -> str:
     """The character's bio with their name and shows hidden and the fact sheet lines removed."""
     text = clean_bio(character.get("description"), limit=4000).replace("**", "")
     lines = [line for line in text.split("\n") if not _LABEL_LINE_RE.match(line.strip())]
     text = "\n".join(lines)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    text = redact_titles(text, hidden_names(character) + hidden_titles(character))
+    names = hidden_names(character)
+    text = redact_titles(text, names + hidden_titles(character))
+    text = redact_spellings(text, names)
     return truncate(text, MAX_CLUE_CHARS)
 
 
