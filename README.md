@@ -18,6 +18,7 @@ Kagari is an anime Discord bot written in Python with [discord.py](https://disco
 | `/guess-character` | Guess an anime character from their description with the name hidden. Four name buttons, a streak, and your best streak is saved. |
 | `/profile [user]` | Your game stats (rounds, accuracy, best streaks) and watchlist counts on one card, or another member's. |
 | `/leaderboard [game]` | The best streaks of everyone who has played Trivia, Higher or lower, or Guess the character. |
+| `/vote <shows> [minutes]` | A quick poll: type 2 to 5 titles separated by commas (the box suggests shows as you type), and everyone votes with a button per show. One changeable vote each; the winner (or a tie) is announced when the starter ends it or the time (up to 24 hours) runs out. |
 | `/airing [today / tomorrow / next 7 days]` | The most popular episodes airing in that window, as cards with times shown in each viewer's local time. |
 | `/watchlist add / list / set / rate / remove` | A private, per-user watchlist (Plan to watch, Watching, Completed) with 1–10 ratings for completed shows, shown as cards. Stored in a local SQLite file. |
 | `/trivia` | Guess the anime from its synopsis, with answer buttons and a streak counter. Your best streak is saved. |
@@ -87,7 +88,7 @@ kagari/
   errors.py        friendly error messages
   check.py         AniList check at start-up
   db.py            SQLite watchlist storage
-  cogs/            one file per command: lookup, recommend, character, season, compare, studio, top, randomchar, higherlower, guesscharacter, profile, leaderboard, airing, watchlist, trivia
+  cogs/            one file per command: lookup, recommend, character, season, compare, studio, top, randomchar, higherlower, guesscharacter, profile, leaderboard, vote, airing, watchlist, trivia
 tests/             automated tests
 deploy/            systemd unit and deploy script
 ```

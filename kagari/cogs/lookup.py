@@ -209,6 +209,27 @@ class LookupCog(commands.Cog):
         minimum = MIN_AUTOCOMPLETE_DIGITS if normalize(text).isdigit() else MIN_AUTOCOMPLETE_CHARS
         if len(text) < minimum:
             return []
+        results = await self.find_media(text)
+        choices = []
+        for media in results:
+            if not isinstance(media.get("id"), int):
+                continue
+            label = display_title(media.get("title"))
+            if media.get("seasonYear"):
+                label += f" ({media['seasonYear']})"
+            choices.append(
+                app_commands.Choice(name=truncate(label, 100), value=f"id:{media['id']}")
+            )
+        if not choices:
+            log.info("Autocomplete for %r found no matches", text)
+            return [search_choice(text)]
+        return choices
+
+    async def find_media(self, text: str) -> list[dict[str, Any]]:
+        """Up to MAX_CHOICES anime matching a (non-empty, stripped) text, best first.
+
+        Used by every title box that suggests shows (also /vote's list of titles).
+        """
         # Our own title list first: it understands half-typed words ("friere" -> Frieren), costs no
         # AniList request and answers instantly. AniList's search only matches whole words, so it
         # is the backup for titles the list does not have (and the only source until it is built).
@@ -226,21 +247,7 @@ class LookupCog(commands.Cog):
                 live = []
             known = {m["id"] for m in results}
             results += [m for m in live if m.get("id") not in known]
-
-        choices = []
-        for media in results[:MAX_CHOICES]:
-            if not isinstance(media.get("id"), int):
-                continue
-            label = display_title(media.get("title"))
-            if media.get("seasonYear"):
-                label += f" ({media['seasonYear']})"
-            choices.append(
-                app_commands.Choice(name=truncate(label, 100), value=f"id:{media['id']}")
-            )
-        if not choices:
-            log.info("Autocomplete for %r found no matches", text)
-            return [search_choice(text)]
-        return choices
+        return results[:MAX_CHOICES]
 
 
 async def setup(bot: commands.Bot) -> None:

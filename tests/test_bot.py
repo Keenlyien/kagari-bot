@@ -58,6 +58,7 @@ async def test_all_commands_register_and_meet_discords_rules(bot):
         "guess-character",
         "profile",
         "leaderboard",
+        "vote",
     }
     group = next(c for c in bot.tree.get_commands() if c.name == "watchlist")
     assert 1 <= len(group.description) <= 100 and len(group.commands) <= 25
@@ -132,6 +133,10 @@ async def test_command_parameters_are_declared_as_intended(bot):
         "Higher or lower",
         "Guess the character",
     ]
+    vote = {p.name: p for p in commands["vote"].parameters}
+    assert list(vote) == ["shows", "minutes"]
+    assert vote["shows"].required and not vote["minutes"].required
+    assert (vote["minutes"].min_value, vote["minutes"].max_value) == (1, 1440)
 
 
 async def test_rate_limit_errors_are_explained_to_the_user(bot):
@@ -221,6 +226,7 @@ async def test_setup_hook_wires_everything_up_and_close_releases_the_session(set
             "guess-character",
             "profile",
             "leaderboard",
+            "vote",
         }
         assert bot.tree.on_error == bot.on_app_command_error
         bot._sync_commands.assert_awaited_once()

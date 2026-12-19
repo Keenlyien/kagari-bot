@@ -36,6 +36,7 @@ EXTENSIONS = (
     "kagari.cogs.guesscharacter",
     "kagari.cogs.profile",
     "kagari.cogs.leaderboard",
+    "kagari.cogs.vote",
 )
 
 
