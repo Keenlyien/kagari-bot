@@ -1,16 +1,16 @@
 """The bot's database: one small SQLite file (free, and built into Python).
 
-It holds each Discord user's watchlist and their best game streaks. Every call opens the file,
-does one thing in one transaction and closes it again, so there is nothing to start up or shut
-down, and a missing file or table is simply created. Calls run in a worker thread so they never
-block the bot.
+It holds each Discord user's watchlist, their best game streaks and their /notify subscriptions.
+Every call opens the file, does one thing in one transaction and closes it again, so there is
+nothing to start up or shut down, and a missing file or table is simply created. Calls run in a
+worker thread so they never block the bot.
 """
 
 import asyncio
 import logging
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -24,13 +24,15 @@ COMPLETED = "COMPLETED"
 STATUSES = (WATCHING, PLANNING, COMPLETED)  # the order lists are shown in
 MIN_RATING, MAX_RATING = 1, 10
 MAX_ITEMS = 500  # shows per person; stops one person filling the disk
+MAX_NOTIFY = 25  # shows one person can ask to be notified about
+LAST_CHECK = "notify_last_check"  # the key under which /notify saves when it last looked
 
 TRIVIA = "trivia"
 HIGHER_LOWER = "higher_lower"
 GUESS_CHARACTER = "guess_character"
 GAMES = (TRIVIA, HIGHER_LOWER, GUESS_CHARACTER)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: the `adult` column of watchlist and notify
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watchlist (
     user_id    INTEGER NOT NULL,
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
     rating     INTEGER CHECK (rating IS NULL OR (rating BETWEEN 1 AND 10)),
     added_at   INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    adult      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, anime_id),
     CHECK (rating IS NULL OR status = 'COMPLETED')
 );
@@ -53,8 +56,20 @@ CREATE TABLE IF NOT EXISTS game_stats (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (user_id, game)
 );
+CREATE TABLE IF NOT EXISTS notify (
+    user_id  INTEGER NOT NULL,
+    anime_id INTEGER NOT NULL,
+    title    TEXT    NOT NULL,
+    added_at INTEGER NOT NULL,
+    adult    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, anime_id)
+);
+CREATE TABLE IF NOT EXISTS bot_state (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
-_COLUMNS = "anime_id, title, year, status, rating"
+_COLUMNS = "anime_id, title, year, status, rating, adult"
 
 
 class WatchlistUnavailable(BotUserError):
@@ -71,6 +86,13 @@ class StatsUnavailable(BotUserError):
         super().__init__("I couldn't read or save your game stats right now. Please try again.")
 
 
+class NotifyUnavailable(BotUserError):
+    """The notification list could not be read or written."""
+
+    def __init__(self) -> None:
+        super().__init__("I couldn't read or save your notifications right now. Please try again.")
+
+
 @dataclass(frozen=True)
 class GameStats:
     best_streak: int
@@ -85,10 +107,11 @@ class WatchItem:
     year: Optional[int]
     status: str
     rating: Optional[int]
+    adult: bool = False  # added from /nsfw: shown only in age-restricted channels
 
 
 def _item(row: tuple) -> WatchItem:
-    return WatchItem(*row)
+    return WatchItem(*row[:5], adult=bool(row[5]))
 
 
 def sort_key(item: WatchItem) -> tuple[int, str, int]:
@@ -114,12 +137,26 @@ class _SQLiteFile:
         conn = sqlite3.connect(self.path, timeout=self._timeout)
         try:
             conn.executescript(_SCHEMA)
-            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            self._migrate(conn)
+            if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
             conn.close()
             raise
         return conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Bring a file made by an older version up to date (a new file already is)."""
+        for table in ("watchlist", "notify"):
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if "adult" not in columns:
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN adult INTEGER NOT NULL DEFAULT 0")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc):  # another call added it a moment ago
+                        raise
+        conn.commit()
 
     def _transaction(self, work: Callable[..., Any], *args: Any) -> Any:
         conn = self._connect()
@@ -172,7 +209,13 @@ class WatchlistDB(_SQLiteFile):
         return await self._run(lambda conn: self._find(conn, user_id, anime_id))
 
     async def add(
-        self, user_id: int, anime_id: int, title: str, year: Optional[int], status: str
+        self,
+        user_id: int,
+        anime_id: int,
+        title: str,
+        year: Optional[int],
+        status: str,
+        adult: bool = False,
     ) -> tuple[str, Optional[WatchItem]]:
         """Add a show.
 
@@ -191,10 +234,10 @@ class WatchlistDB(_SQLiteFile):
             now = int(self._clock())
             conn.execute(
                 "INSERT INTO watchlist (user_id, anime_id, title, year, status, rating, "
-                "added_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
-                (user_id, anime_id, title, year, status, now, now),
+                "added_at, updated_at, adult) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                (user_id, anime_id, title, year, status, now, now, 1 if adult else 0),
             )
-            return "added", WatchItem(anime_id, title, year, status, None)
+            return "added", WatchItem(anime_id, title, year, status, None, bool(adult))
 
         return await self._run(work)
 
@@ -216,7 +259,7 @@ class WatchlistDB(_SQLiteFile):
                 "WHERE user_id = ? AND anime_id = ?",
                 (status, rating, int(self._clock()), user_id, anime_id),
             )
-            return before, WatchItem(anime_id, before.title, before.year, status, rating)
+            return before, replace(before, status=status, rating=rating)
 
         return await self._run(work)
 
@@ -241,11 +284,7 @@ class WatchlistDB(_SQLiteFile):
                 "WHERE user_id = ? AND anime_id = ?",
                 (rating, int(self._clock()), user_id, anime_id),
             )
-            return (
-                "rated",
-                WatchItem(anime_id, item.title, item.year, item.status, rating),
-                item.rating,
-            )
+            return "rated", replace(item, rating=rating), item.rating
 
         return await self._run(work)
 
@@ -348,3 +387,111 @@ class StatsDB(_SQLiteFile):
             return ahead + 1, total
 
         return await self._run(work)
+
+
+@dataclass(frozen=True)
+class NotifyItem:
+    anime_id: int
+    title: str
+    adult: bool = False  # picked from /nsfw: shown only in age-restricted channels
+
+
+class NotifyDB(_SQLiteFile):
+    """Who wants a message when a new episode of which show airs (/notify).
+
+    Also remembers when the background check last looked, so a restart does not lose episodes.
+    Same file as the watchlist.
+    """
+
+    _unavailable = NotifyUnavailable
+    _what = "Notification database"
+
+    async def items(self, user_id: int) -> list[NotifyItem]:
+        """One person's shows, A to Z."""
+
+        def work(conn):
+            rows = conn.execute(
+                "SELECT anime_id, title, adult FROM notify WHERE user_id = ?", (user_id,)
+            ).fetchall()
+            return [NotifyItem(r[0], r[1], bool(r[2])) for r in rows]
+
+        return sorted(await self._run(work), key=lambda i: (i.title.casefold(), i.anime_id))
+
+    async def add(self, user_id: int, anime_id: int, title: str, adult: bool = False) -> str:
+        """Subscribe. Returns "added", "exists" or "full"."""
+
+        def work(conn):
+            exists = conn.execute(
+                "SELECT 1 FROM notify WHERE user_id = ? AND anime_id = ?", (user_id, anime_id)
+            ).fetchone()
+            if exists:
+                return "exists"
+            count = conn.execute(
+                "SELECT COUNT(*) FROM notify WHERE user_id = ?", (user_id,)
+            ).fetchone()[0]
+            if count >= MAX_NOTIFY:
+                return "full"
+            conn.execute(
+                "INSERT INTO notify (user_id, anime_id, title, added_at, adult)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (user_id, anime_id, title, int(self._clock()), 1 if adult else 0),
+            )
+            return "added"
+
+        return await self._run(work)
+
+    async def remove(self, user_id: int, anime_id: int) -> Optional[NotifyItem]:
+        """Unsubscribe. Returns what was removed, or None when it was not there."""
+
+        def work(conn):
+            row = conn.execute(
+                "SELECT anime_id, title, adult FROM notify WHERE user_id = ? AND anime_id = ?",
+                (user_id, anime_id),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "DELETE FROM notify WHERE user_id = ? AND anime_id = ?", (user_id, anime_id)
+                )
+            return NotifyItem(row[0], row[1], bool(row[2])) if row else None
+
+        return await self._run(work)
+
+    async def remove_user(self, user_id: int) -> int:
+        """Drop everything one person subscribed to (their account is gone). Returns the count."""
+
+        def work(conn):
+            return conn.execute("DELETE FROM notify WHERE user_id = ?", (user_id,)).rowcount
+
+        return await self._run(work)
+
+    async def everyone(self) -> list[tuple[int, int, str, int, bool]]:
+        """Every subscription as (user id, anime id, title, added, adult), in a steady order."""
+
+        def work(conn):
+            return conn.execute(
+                "SELECT user_id, anime_id, title, added_at, adult FROM notify"
+                " ORDER BY user_id, anime_id"
+            ).fetchall()
+
+        return [(r[0], r[1], r[2], r[3], bool(r[4])) for r in await self._run(work)]
+
+    async def last_check(self) -> Optional[int]:
+        """When the background check last finished (unix seconds), or None if it never has."""
+
+        def work(conn):
+            row = conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?", (LAST_CHECK,)
+            ).fetchone()
+            return row[0] if row else None
+
+        return await self._run(work)
+
+    async def set_last_check(self, when: int) -> None:
+        def work(conn):
+            conn.execute(
+                "INSERT INTO bot_state (key, value) VALUES (?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (LAST_CHECK, int(when)),
+            )
+
+        await self._run(work)

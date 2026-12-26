@@ -13,6 +13,7 @@ from discord.ext import commands
 from kagari.anilist import AniListError, AniListNotFound
 from kagari.embeds import build_media_embed
 from kagari.errors import describe_error
+from kagari.showcontrols import ShowControls
 
 log = logging.getLogger(__name__)
 
@@ -59,15 +60,36 @@ class Filters:
         return " · ".join(parts)
 
 
-class RecommendView(discord.ui.View):
-    def __init__(self, cog: "RecommendCog", filters: Filters, pool: list[dict], seen: set[int]):
+class RecommendView(ShowControls, discord.ui.View):
+    """The pick's buttons: add it to your watchlist, ask for episode messages, roll another.
+
+    Anyone in the channel can use them: the watchlist and Notify controls change the list of
+    whoever presses them, and "Another one" changes the shared card.
+    """
+
+    def __init__(
+        self,
+        cog: "RecommendCog",
+        filters: Filters,
+        pool: list[dict],
+        seen: set[int],
+        media: Optional[dict] = None,
+    ):
         super().__init__(timeout=180)
         self.cog = cog
         self.filters = filters
         self.pool = pool
         self.seen = seen
+        self.media: dict = media or {}  # the show on the card
         self.message: Optional[discord.Message] = None
         self._lock = asyncio.Lock()  # two quick presses must not both refill the pool
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        """The controls for the show on the card (a finished show has no Notify button)."""
+        self.clear_items()
+        self.add_controls()
+        self.add_item(self.another)
 
     @discord.ui.button(label="Another one", emoji="🎲", style=discord.ButtonStyle.primary)
     async def another(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -85,6 +107,8 @@ class RecommendView(discord.ui.View):
                 )
                 return
             self.seen.add(media["id"])
+            self.media = media
+            self._rebuild()
             await interaction.edit_original_response(
                 content=None, embed=self.cog.embed_for(media, self.filters, total), view=self
             )
@@ -187,7 +211,7 @@ class RecommendCog(commands.Cog):
                 "or episode limit."
             )
             return
-        view = RecommendView(self, filters, pool, {media["id"]})
+        view = RecommendView(self, filters, pool, {media["id"]}, media)
         view.message = await interaction.followup.send(
             embed=self.embed_for(media, filters, total), view=view, wait=True
         )

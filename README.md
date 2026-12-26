@@ -6,9 +6,9 @@ Kagari is an anime Discord bot written in Python with [discord.py](https://disco
 
 | Command | What it does |
 |---|---|
-| `/anime <title>` | Anime details: synopsis, score, episodes, studio, genres, next episode. Title suggestions as you type, tolerant of typos. Shows the series' seasons, movies and spin-offs, with a dropdown to open any related show. |
-| `/recommend [genre] [min_score] [max_episodes]` | A random pick from the ~5,000 most popular anime that fit your filters. **Another one** never repeats a pick. |
-| `/character <name>` | A character card: picture, series and role, Japanese and English voice actors, and a short bio. Dropdowns switch to other matching characters and to the other characters played by the voice actor; a **Voice** button picks the Japanese or the English actor. |
+| `/anime <title>` | Anime details: synopsis, score, episodes, studio, genres, next episode. Title suggestions as you type (25 random popular titles in an empty box), tolerant of typos. Shows the series' seasons, movies and spin-offs, with a dropdown to open any related show, a dropdown to add the show to your watchlist and a **Notify me** button for shows still airing. |
+| `/recommend [genre] [min_score] [max_episodes]` | A random pick from the ~5,000 most popular anime that fit your filters. **Another one** never repeats a pick. Under each pick: a dropdown to add it to your watchlist and a **Notify me** button for shows still airing. |
+| `/character <name>` | A character card: picture, series and role, Japanese and English voice actors, and a short bio. Dropdowns switch to other matching characters and to the other characters played by the voice actor; a **Voice** button picks the Japanese or the English actor. The name box suggests popular characters and narrows them as you type. |
 | `/season [winter / spring / summer / fall] [year]` | The top 25 anime of a season as cards, 5 per page, with a **Sort** button for popularity or score. Defaults to the current season. |
 | `/compare <first> <second>` | Two anime side by side in one card: two columns (score, popularity, episodes, format, status, year, studio, genres) with both covers in a row, and a 🏆 on the higher score and the higher popularity. Title suggestions as in `/anime`. |
 | `/studio <name>` | An animation studio and the shows it is the main studio of, as cards (5 per page), with a **Sort** button (popularity, score, newest), a dropdown that opens a show's full card and a dropdown of other matching studios. The name box suggests 25 random well-known studios each time, and narrows them as you type. |
@@ -20,10 +20,21 @@ Kagari is an anime Discord bot written in Python with [discord.py](https://disco
 | `/leaderboard [game]` | The best streaks of everyone who has played Trivia, Higher or lower, or Guess the character. |
 | `/vote <shows> [minutes]` | A quick poll: type 2 to 5 titles separated by commas (the box suggests shows as you type), and everyone votes with a button per show. One changeable vote each; the winner (or a tie) is announced when the starter ends it or the time (up to 24 hours) runs out. |
 | `/airing [today / tomorrow / next 7 days]` | The most popular episodes airing in that window, as cards with times shown in each viewer's local time. |
-| `/watchlist add / list / set / rate / remove` | A private, per-user watchlist (Plan to watch, Watching, Completed) with 1–10 ratings for completed shows, shown as cards. Stored in a local SQLite file. |
+| `/watchlist add / list / set / rate / remove` | A private, per-user watchlist (Plan to watch, Watching, Completed) with 1–10 ratings for completed shows, shown as cards. Stored in a local SQLite file. The title box of `add` suggests popular shows. |
 | `/trivia` | Guess the anime from its synopsis, with answer buttons and a streak counter. Your best streak is saved. |
+| `/notify add / list / remove` | Pick up to 25 shows and the bot sends you a direct message when a new episode airs (checked about every 10 minutes; times are AniList's Japanese broadcast times). It stops by itself after a show's final episode. `list` shows your picks as private cards (cover, details and when the next episode airs). Needs direct messages from server members to be allowed. |
+| `/nsfw anime / recommend / top / studio` | **Optional, off by default.** The same kind of lookups for hentai and ecchi anime, with covers. Only works in age-restricted channels. See below. |
 
-Adult titles are hidden wherever AniList flags them. The bot keeps its own request budget and cache so it stays within AniList's rate limit.
+Adult titles are hidden wherever AniList flags them. `/nsfw` is optional and off by default (see below). The bot keeps its own request budget and cache so it stays within AniList's rate limit.
+
+## Optional: adult content (`/nsfw`)
+
+`/nsfw` is for people who want hentai and ecchi anime. It is **off unless you turn it on**: with the default settings the command does not exist on your bot, and the other commands never show adult titles.
+
+- Turn it on by adding `ENABLE_NSFW=true` to `.env` and restarting the bot.
+- It only works in channels that you mark as age-restricted (Channel settings, then *Age-Restricted Channel*). In direct messages and ordinary channels it refuses, and Discord hides it there as well.
+- `/nsfw anime <title>`, `/nsfw recommend [content]`, `/nsfw top [content]` and `/nsfw studio <name>` work like their normal counterparts. `/nsfw studio` lists a studio's shows whether it is the main studio or a producer (adult studios are often filed as producers), and also finds a name typed without its space ("Bunnywalker"). *Content* is hentai (what AniList flags as adult), ecchi (the Ecchi genre) or both.
+- The title box of `/nsfw anime` suggests popular titles before you type. Each result has a menu to add the show to your `/watchlist` and a button for `/notify`. These entries are only shown in age-restricted channels, are not counted on `/profile`, and their episode messages have no cover image.
 
 ## Quick start
 
@@ -57,6 +68,7 @@ Keep `.env` private. It is listed in `.gitignore`.
 | `ANILIST_MAX_PER_MINUTE` | no | `25` | Self-imposed cap on AniList requests (1 to 90) |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 | `DATA_DIR` | no | `data` in the project | Where the bot keeps its saved files: the title list and the watchlist database |
+| `ENABLE_NSFW` | no | `false` | `true` turns on `/nsfw` (see above) |
 
 On its first start the bot builds a local title list in the background (about 10 minutes, one AniList request every 6 seconds). Until it is ready, `/anime` suggestions only match whole words. If suggestions look wrong, `python -m kagari.check frieren` asks AniList the same question and says what went wrong.
 
@@ -73,13 +85,17 @@ kagari/
   config.py        reads settings
   anilist.py       AniList client (cache, request budget, errors)
   catalog.py       local title list: typo-tolerant search and the random pool
+  characterpool.py local list of the most favourited characters
+  showcontrols.py  watchlist dropdown and Notify button under show cards
+  showlabels.py    watchlist status names and text helpers
   franchise.py     seasons, spin-offs and related shows
   embeds.py        embed building
   textutil.py      text cleanup
   errors.py        friendly error messages
   check.py         AniList check at start-up
-  db.py            SQLite watchlist storage
-  cogs/            one file per command: lookup, recommend, character, season, compare, studio, top, randomchar, higherlower, guesscharacter, profile, leaderboard, vote, airing, watchlist, trivia
+  db.py            SQLite storage (watchlist, game stats, notifications)
+  adult.py         where adult entries may be shown
+  cogs/            one file per command: lookup, recommend, character, season, compare, studio, top, randomchar, higherlower, guesscharacter, profile, leaderboard, vote, airing, watchlist, trivia, notify, nsfw (optional)
 ```
 
 ## Credits

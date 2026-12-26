@@ -10,6 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from kagari.adult import can_show_adult
 from kagari.anilist import AniListError, AniListNotFound
 from kagari.catalog import normalize
 from kagari.cogs.lookup import resolve_media, search_choice
@@ -25,12 +26,11 @@ from kagari.db import (
     WatchItem,
 )
 from kagari.embeds import display_title, parse_color
+from kagari.showlabels import STATUS_EMOJI, STATUS_NAMES, named, safe
 from kagari.textutil import truncate
 
 log = logging.getLogger(__name__)
 
-STATUS_NAMES = {PLANNING: "Plan to watch", WATCHING: "Watching", COMPLETED: "Completed"}
-STATUS_EMOJI = {PLANNING: "🕒", WATCHING: "▶️", COMPLETED: "✅"}
 STATUS_CHOICES = [
     app_commands.Choice(name=STATUS_NAMES[PLANNING], value=PLANNING),
     app_commands.Choice(name=STATUS_NAMES[WATCHING], value=WATCHING),
@@ -39,22 +39,10 @@ STATUS_CHOICES = [
 CARDS_PER_PAGE = 5  # one embed per card; Discord allows 10 embeds per message
 MAX_CHOICES = 25  # Discord shows at most 25 suggestions
 VIEW_TIMEOUT = 600  # seconds; shorter than the 15 minutes Discord allows for editing the message
-TITLE_LIMIT = 80  # characters of a title shown in a list line or a message
 ID_PREFIX = "id:"  # autocomplete values name a show by its AniList id, as /anime does
 
 
 # ---------------------------------------------------------------- text helpers
-
-
-def safe(text: str, limit: int = TITLE_LIMIT) -> str:
-    """Text that can sit inside **bold** in a message without formatting or pinging anyone."""
-    return discord.utils.escape_mentions(discord.utils.escape_markdown(truncate(text, limit)))
-
-
-def named(item: WatchItem) -> str:
-    """The show as it is written in messages: **Title** (year)."""
-    year = f" ({item.year})" if item.year else ""
-    return f"**{safe(item.title)}**{year}"
 
 
 def choice_label(item: WatchItem) -> str:
@@ -122,6 +110,14 @@ def list_choices(items: list[WatchItem], current: str) -> list[app_commands.Choi
 # ---------------------------------------------------------------- the list
 
 
+def hidden_note(hidden: int) -> str:
+    """Said when adult entries are left out of a list because of where it was asked for."""
+    return (
+        f"{hidden} adult {'entry is' if hidden == 1 else 'entries are'} hidden here. "
+        "They show in age-restricted channels."
+    )
+
+
 def page_count(total: int) -> int:
     return max(1, -(-total // CARDS_PER_PAGE))
 
@@ -167,9 +163,11 @@ class WatchlistView(discord.ui.View):
         anilist,
         items: list[WatchItem],
         status: Optional[str] = None,
+        allow_adult: bool = False,
     ):
         super().__init__(timeout=VIEW_TIMEOUT)
         self.owner_id = owner_id
+        self.allow_adult = allow_adult  # adult entries are in `items`: ask AniList for them too
         self.anilist = anilist
         self.items = items
         self.counts = {s: sum(1 for i in items if i.status == s) for s in STATUSES}
@@ -213,7 +211,9 @@ class WatchlistView(discord.ui.View):
         media: dict[int, Any] = {}
         self.degraded = False
         try:
-            media = await self.anilist.get_media_by_ids([i.anime_id for i in chunk])
+            media = await self.anilist.get_media_by_ids(
+                [i.anime_id for i in chunk], allow_adult=self.allow_adult
+            )
         except AniListError as exc:
             log.warning("Could not load details for the watchlist page: %s", exc)
             self.degraded = True
@@ -313,9 +313,19 @@ class WatchlistCog(commands.GroupCog, name="watchlist", description="Keep track 
             text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
+    async def _visible(self, interaction: discord.Interaction) -> tuple[list[WatchItem], bool, int]:
+        """The person's list as it may be shown here: (items, adult entries included, how many
+        adult entries are hidden). Adult entries (added from /nsfw) show only in age-restricted
+        channels, and only while the bot's owner has /nsfw turned on."""
+        items = await self.db.items(interaction.user.id)
+        if can_show_adult(self.bot.settings, interaction):
+            return items, True, 0
+        visible = [i for i in items if not i.adult]
+        return visible, False, len(items) - len(visible)
+
     async def _find(self, interaction: discord.Interaction, text: str) -> Optional[WatchItem]:
         """The show on the person's list that `text` means, or None after telling them why not."""
-        item, problem = match_item(await self.db.items(interaction.user.id), text)
+        item, problem = match_item((await self._visible(interaction))[0], text)
         if item is not None:
             return item
         shown = text if not text.startswith(ID_PREFIX) else "that show"
@@ -337,7 +347,7 @@ class WatchlistCog(commands.GroupCog, name="watchlist", description="Keep track 
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         try:
-            return list_choices(await self.db.items(interaction.user.id), current)
+            return list_choices((await self._visible(interaction))[0], current)
         except Exception:  # a suggestion box must never raise; the command itself will explain
             log.warning("Could not load watchlist suggestions", exc_info=True)
             return []
@@ -413,17 +423,22 @@ class WatchlistCog(commands.GroupCog, name="watchlist", description="Keep track 
     async def show_list(self, interaction: discord.Interaction, status: Optional[str] = None):
         await interaction.response.defer(ephemeral=True)
         which = status if status in STATUS_NAMES else None
-        items = await self.db.items(interaction.user.id)
+        items, adult_shown, hidden = await self._visible(interaction)
         if not items:
-            await self._say(
-                interaction, "Your watchlist is empty. Add a show with `/watchlist add`."
-            )
+            text = "Your watchlist is empty. Add a show with `/watchlist add`."
+            if hidden:
+                text += f"\n-# {hidden_note(hidden)}"
+            await self._say(interaction, text)
             return
         if which is not None and not any(i.status == which for i in items):
             await self._say(interaction, f"You have nothing marked **{STATUS_NAMES[which]}** yet.")
             return
-        view = WatchlistView(interaction.user.id, self.bot.anilist, items, which)
+        view = WatchlistView(
+            interaction.user.id, self.bot.anilist, items, which, allow_adult=adult_shown
+        )
         payload = await view.payload()
+        if hidden:
+            payload["content"] += f"\n-# {hidden_note(hidden)}"
         if not view.children:  # one page and one status: nothing to press
             payload.pop("view")
         sent = await interaction.followup.send(

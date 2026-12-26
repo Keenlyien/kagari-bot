@@ -15,7 +15,7 @@ from kagari.catalog import Catalog
 from kagari.characterpool import CharacterPool
 from kagari.check import check_suggestions
 from kagari.config import Settings
-from kagari.db import StatsDB, WatchlistDB
+from kagari.db import NotifyDB, StatsDB, WatchlistDB
 from kagari.errors import describe_error
 
 log = logging.getLogger(__name__)
@@ -37,7 +37,9 @@ EXTENSIONS = (
     "kagari.cogs.profile",
     "kagari.cogs.leaderboard",
     "kagari.cogs.vote",
+    "kagari.cogs.notify",
 )
+NSFW_EXTENSION = "kagari.cogs.nsfw"  # loaded only when ENABLE_NSFW is true
 
 
 class KagariBot(commands.Bot):
@@ -55,9 +57,11 @@ class KagariBot(commands.Bot):
         self.characters = CharacterPool(settings.data_dir / "characters.json")
         self.watchlist = WatchlistDB(settings.data_dir / "watchlist.db")
         self.stats = StatsDB(settings.data_dir / "watchlist.db")  # same file: one thing to back up
+        self.notify = NotifyDB(settings.data_dir / "watchlist.db")
         self._anilist_check: Optional[asyncio.Task] = None
         self._catalog_task: Optional[asyncio.Task] = None
         self._characters_task: Optional[asyncio.Task] = None
+        self._notify_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession()
@@ -68,6 +72,8 @@ class KagariBot(commands.Bot):
         self.characters.load()  # likewise the saved character list
         for extension in EXTENSIONS:
             await self.load_extension(extension)
+        if self.settings.enable_nsfw:
+            await self.load_extension(NSFW_EXTENSION)
         self.tree.on_error = self.on_app_command_error
         await self._sync_commands()
 
@@ -97,6 +103,10 @@ class KagariBot(commands.Bot):
             self._catalog_task = asyncio.create_task(self._maintain_catalog())
         if self._characters_task is None and self.anilist is not None:
             self._characters_task = asyncio.create_task(self._maintain_characters())
+        if self._notify_task is None:
+            cog = self.get_cog("notify")
+            if cog is not None:
+                self._notify_task = asyncio.create_task(cog.run())
 
     async def _check_anilist(self) -> None:
         """Log whether AniList answers, and open the connection before the first user needs it."""
@@ -131,7 +141,12 @@ class KagariBot(commands.Bot):
             log.exception("The character list builder crashed; /random-char uses the top 1,000.")
 
     async def close(self) -> None:
-        for task in (self._anilist_check, self._catalog_task, self._characters_task):
+        for task in (
+            self._anilist_check,
+            self._catalog_task,
+            self._characters_task,
+            self._notify_task,
+        ):
             if task is not None:
                 task.cancel()
         if self.session is not None:

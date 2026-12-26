@@ -21,6 +21,7 @@ from kagari.franchise import (
     build_franchise,
     menu_description,
 )
+from kagari.showcontrols import ShowControls
 from kagari.textutil import truncate
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,17 @@ async def resolve_media(anilist, text: str) -> dict[str, Any]:
     if match:
         return await anilist.get_by_id(int(match.group(1)))
     return await anilist.get_by_search(text)
+
+
+def media_choice(media: dict[str, Any]) -> Optional[app_commands.Choice[str]]:
+    """One suggestion for a show: its title and year, worth "id:123" (None without a usable id)."""
+    media_id = media.get("id")
+    if not isinstance(media_id, int) or isinstance(media_id, bool):
+        return None
+    label = display_title(media.get("title"))
+    if media.get("seasonYear"):
+        label += f" ({media['seasonYear']})"
+    return app_commands.Choice(name=truncate(label, 100), value=f"id:{media_id}")
 
 
 def search_choice(text: str) -> app_commands.Choice[str]:
@@ -72,20 +84,32 @@ class RelatedSelect(discord.ui.Select):
         await self.view.open_related(interaction, int(self.values[0]))
 
 
-class RelatedView(discord.ui.View):
-    """A dropdown of related shows under an /anime result.
+class RelatedView(ShowControls, discord.ui.View):
+    """The controls under an /anime result: a dropdown of related shows (when there are any),
+    a dropdown to add the show to your watchlist and a button to ask for episode messages.
 
-    The person who ran the command gets the message updated in place. Anyone else who picks
-    something gets their own private copy, so one person cannot change what others are reading.
+    The person who ran the command gets the message updated in place when they pick a related
+    show. Anyone else who picks something gets their own private copy, so one person cannot change
+    what others are reading. The watchlist and Notify controls work for whoever presses them: they
+    change that person's own list and the answer is private to them.
     """
 
-    def __init__(self, cog: "LookupCog", owner_id: int, related: list[Related]):
+    def __init__(
+        self,
+        cog: "LookupCog",
+        owner_id: int,
+        related: list[Related],
+        media: Optional[dict[str, Any]] = None,
+    ):
         super().__init__(timeout=MENU_TIMEOUT)
         self.cog = cog
         self.owner_id = owner_id
+        self.media: dict[str, Any] = media or {}  # the show on the card
         self.message: Optional[discord.Message] = None
         self.busy = False
-        self.add_item(RelatedSelect(related))
+        if related:
+            self.add_item(RelatedSelect(related))
+        self.add_controls()
 
     async def open_related(self, interaction: discord.Interaction, media_id: int) -> None:
         if self.busy:  # a second pick while the first is still loading
@@ -136,13 +160,13 @@ class LookupCog(commands.Cog):
 
     async def render(
         self, media: dict[str, Any], viewer_id: int
-    ) -> tuple[discord.Embed, Optional[RelatedView]]:
-        """The embed (with series info) and, when there are related shows, the dropdown."""
+    ) -> tuple[discord.Embed, RelatedView]:
+        """The embed (with series info) and its controls: the dropdown of related shows (when
+        there are any), the watchlist dropdown and, for a show that still airs, Notify me."""
         franchise: Franchise = await build_franchise(self.bot.anilist, media)
         embed = build_media_embed(media)
         add_franchise_fields(embed, franchise)
-        view = RelatedView(self, viewer_id, franchise.menu) if franchise.menu else None
-        return embed, view
+        return embed, RelatedView(self, viewer_id, franchise.menu, media)
 
     @app_commands.command(
         name="anime", description="Look up an anime: synopsis, score, seasons, spin-offs and more"
@@ -204,22 +228,16 @@ class LookupCog(commands.Cog):
     async def suggest(self, current: str) -> list[app_commands.Choice[str]]:
         """Title suggestions for a box being typed in (also used by /watchlist add)."""
         text = current.strip()
+        if not text:  # nothing typed yet: a few popular titles to pick from, different every time
+            shown = (media_choice(e.as_media()) for e in self.bot.catalog.popular(MAX_CHOICES))
+            return [choice for choice in shown if choice is not None]
         # Only numbers ("86") may start with 2 characters. Letters, or letters mixed with
         # numbers, still wait for 3.
         minimum = MIN_AUTOCOMPLETE_DIGITS if normalize(text).isdigit() else MIN_AUTOCOMPLETE_CHARS
         if len(text) < minimum:
             return []
         results = await self.find_media(text)
-        choices = []
-        for media in results:
-            if not isinstance(media.get("id"), int):
-                continue
-            label = display_title(media.get("title"))
-            if media.get("seasonYear"):
-                label += f" ({media['seasonYear']})"
-            choices.append(
-                app_commands.Choice(name=truncate(label, 100), value=f"id:{media['id']}")
-            )
+        choices = [choice for choice in map(media_choice, results) if choice is not None]
         if not choices:
             log.info("Autocomplete for %r found no matches", text)
             return [search_choice(text)]
