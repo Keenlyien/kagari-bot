@@ -25,6 +25,7 @@ class Settings:
     anilist_max_per_minute: int = 25
     log_level: str = "INFO"
     data_dir: Path = DEFAULT_DATA_DIR
+    enable_nsfw: bool = False  # load /nsfw (adult and Ecchi shows, age-restricted channels only)
 
 
 def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
@@ -71,6 +72,14 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
     data_dir_raw = (env.get("DATA_DIR") or "").strip()
     data_dir = Path(data_dir_raw).expanduser() if data_dir_raw else DEFAULT_DATA_DIR
 
+    nsfw_raw = (env.get("ENABLE_NSFW") or "").strip().lower()
+    if nsfw_raw in ("1", "true", "yes", "on"):
+        enable_nsfw = True
+    elif nsfw_raw in ("", "0", "false", "no", "off"):
+        enable_nsfw = False
+    else:
+        raise ConfigError(f"ENABLE_NSFW must be true or false, got {nsfw_raw!r}.")
+
     return Settings(
         token=token,
         timezone=timezone,
@@ -78,4 +87,5 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         anilist_max_per_minute=budget,
         log_level=level,
         data_dir=data_dir,
+        enable_nsfw=enable_nsfw,
     )

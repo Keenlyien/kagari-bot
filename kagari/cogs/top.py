@@ -131,6 +131,11 @@ class TopView(discord.ui.View):
         self.next_page.disabled = self.page >= self.pages - 1
         self.indicator.label = f"{self.page + 1} / {self.pages}"
 
+    async def _fetch(self, sort: str) -> list[Show]:
+        """The top shows in one order (the one place the list is asked for, so /nsfw top can
+        ask for its own)."""
+        return await self.anilist.top(sort, genre=self.genre, format=self.fmt)
+
     # ---- interaction
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -170,9 +175,7 @@ class TopView(discord.ui.View):
             sort = next_sort(self.sort)
             if sort not in self.lists:
                 try:
-                    self.lists[sort] = await self.anilist.top(
-                        sort, genre=self.genre, format=self.fmt
-                    )
+                    self.lists[sort] = await self._fetch(sort)
                 except AniListError as exc:
                     await interaction.followup.send(
                         describe_error(exc) or "I couldn't load that ranking.", ephemeral=True

@@ -156,6 +156,30 @@ query ($start: Int, $end: Int, $page: Int) {
 }
 """
 
+# The episodes of some chosen shows that aired in a window (/notify's background check). Variables:
+# $ids (AniList media ids), $start and $end (unix seconds) and $page.
+Q_AIRING_FOR = """
+query ($ids: [Int], $start: Int, $end: Int, $page: Int) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    airingSchedules(
+      mediaId_in: $ids, airingAt_greater: $start, airingAt_lesser: $end, sort: TIME
+    ) {
+      airingAt
+      episode
+      media {
+        id
+        siteUrl
+        title { romaji english }
+        episodes
+        status
+        coverImage { large color }
+      }
+    }
+  }
+}
+"""
+
 Q_POPULAR = """
 query ($page: Int) {
   Page(page: $page, perPage: 50) {
@@ -216,6 +240,7 @@ query ($ids: [Int]) {
       isAdult
       startDate { year month day }
       coverImage { large color }
+      nextAiringEpisode { episode airingAt }
     }
   }
 }
@@ -327,10 +352,13 @@ TOP_MIN_POPULARITY = 5000
 RANDOM_CHARACTER_PAGES = 20  # pages of 50: the 1,000 most favourited characters
 
 
-def build_top_query(*, genre: bool, format: bool, min_popularity: bool) -> str:
-    """The /top query. Only the filters in use are declared, so no null arguments are sent."""
+def build_top_query(*, genre: bool, format: bool, min_popularity: bool, adult: bool = False) -> str:
+    """The /top query. Only the filters in use are declared, so no null arguments are sent.
+
+    `adult` asks for adult-flagged shows only (/nsfw top); otherwise they are left out.
+    """
     declarations = ["$sort: [MediaSort]"]
-    arguments = ["type: ANIME", "isAdult: false", "sort: $sort"]
+    arguments = ["type: ANIME", f"isAdult: {'true' if adult else 'false'}", "sort: $sort"]
     if format:
         declarations.append("$format: MediaFormat")
         arguments.append("format: $format")
@@ -413,6 +441,128 @@ query ($id: Int, $sort: [MediaSort]) {
 STUDIO_SORTS = {"POPULARITY": "POPULARITY_DESC", "SCORE": "SCORE_DESC", "NEWEST": "START_DATE_DESC"}
 # /studio lists these formats, as /season does (specials and music videos would crowd the list).
 STUDIO_FORMATS = frozenset({"TV", "TV_SHORT", "MOVIE", "OVA", "ONA"})
+
+
+# /nsfw's title search: adult-flagged shows, and (a second query, since AniList cannot "or" two
+# filters) Ecchi shows that are not adult-flagged.
+Q_NSFW_SEARCH_ADULT = """
+query ($search: String) {
+  Page(page: 1, perPage: 15) {
+    media(search: $search, type: ANIME, isAdult: true, sort: SEARCH_MATCH) {
+      id
+      title { romaji english }
+      seasonYear
+      format
+      genres
+      isAdult
+    }
+  }
+}
+"""
+
+Q_NSFW_SEARCH_ECCHI = """
+query ($search: String) {
+  Page(page: 1, perPage: 15) {
+    media(search: $search, type: ANIME, genre: "Ecchi", isAdult: false, sort: SEARCH_MATCH) {
+      id
+      title { romaji english }
+      seasonYear
+      format
+      genres
+      isAdult
+    }
+  }
+}
+"""
+
+# /nsfw anime's suggestions before anything is typed: the 50 most popular adult-flagged shows and
+# the 50 most popular Ecchi shows (the same formats /nsfw recommend picks from).
+Q_NSFW_POPULAR_ADULT = """
+query {
+  Page(page: 1, perPage: 50) {
+    media(
+      type: ANIME, isAdult: true, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA], sort: POPULARITY_DESC
+    ) {
+      id
+      title { romaji english }
+      seasonYear
+      format
+      isAdult
+    }
+  }
+}
+"""
+
+Q_NSFW_POPULAR_ECCHI = """
+query {
+  Page(page: 1, perPage: 50) {
+    media(
+      type: ANIME, genre: "Ecchi", isAdult: false, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA],
+      sort: POPULARITY_DESC
+    ) {
+      id
+      title { romaji english }
+      seasonYear
+      format
+      isAdult
+    }
+  }
+}
+"""
+
+# One show of /nsfw recommend's pool: the $page-th most popular adult-flagged show (or Ecchi show),
+# in full, with how many there are in all. A page of one show, so a pick costs one small request.
+Q_NSFW_PICK_ADULT = (
+    """
+query ($page: Int) {
+  Page(page: $page, perPage: 1) {
+    pageInfo { total }
+    media(
+      type: ANIME, isAdult: true, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA], sort: POPULARITY_DESC
+    ) { ...MediaFields }
+  }
+}
+"""
+    + MEDIA_FRAGMENT
+)
+
+Q_NSFW_PICK_ECCHI = (
+    """
+query ($page: Int) {
+  Page(page: $page, perPage: 1) {
+    pageInfo { total }
+    media(
+      type: ANIME, genre: "Ecchi", isAdult: false, format_in: [TV, TV_SHORT, MOVIE, OVA, ONA],
+      sort: POPULARITY_DESC
+    ) { ...MediaFields }
+  }
+}
+"""
+    + MEDIA_FRAGMENT
+)
+
+# /nsfw studio: one page of 25 of ALL the studio's credits (main or not, since the adult studios
+# are mostly credited as producers), asked page by page because Studio.media allows 25 at most
+# and the adult and Ecchi shows are picked out of what comes back.
+Q_STUDIO_NSFW = Q_STUDIO.replace(
+    "query ($id: Int, $sort: [MediaSort])", "query ($id: Int, $sort: [MediaSort], $page: Int)"
+).replace(
+    "media(isMain: true, sort: $sort, perPage: 25) {\n      nodes {",
+    "media(sort: $sort, page: $page, perPage: 25) {\n      pageInfo { hasNextPage }\n      nodes {",
+)
+assert "$page" in Q_STUDIO_NSFW and "isMain" not in Q_STUDIO_NSFW  # the replacements applied
+NSFW_STUDIO_PAGES = 4  # pages of 25 credits read for /nsfw studio (100 shows at most)
+
+# /nsfw: the kinds of show, the size of the pool a random pick is drawn from, and the fans a show
+# needs to be ranked by score (adult shows have far fewer than the ones /top ranks).
+NSFW_KINDS = ("HENTAI", "ECCHI")
+NSFW_POOL_LIMIT = 1000
+NSFW_MIN_POPULARITY = 1000
+
+
+def is_nsfw_media(media: Json) -> bool:
+    """Adult-flagged, or an Ecchi show: what /nsfw is for."""
+    return bool(media.get("isAdult")) or "Ecchi" in (media.get("genres") or [])
 
 
 # One page of the local catalog: the most popular anime first, just the fields searching and
@@ -583,14 +733,15 @@ def order_top(shows: list[Json], sort: str) -> list[Json]:
     return sorted(shows, key=lambda s: -popularity(s))
 
 
-def _is_animation_studio(studio: Json) -> bool:
-    """True for a studio with an id and a name that is not marked as a producer or publisher."""
+def _is_animation_studio(studio: Json, *, producers: bool = False) -> bool:
+    """True for a studio with an id and a name that is not marked as a producer or publisher
+    (unless `producers`, then any company with an id and a name)."""
     return (
         isinstance(studio.get("id"), int)
         and not isinstance(studio["id"], bool)
         and isinstance(studio.get("name"), str)
         and bool(studio["name"].strip())
-        and studio.get("isAnimationStudio") is not False
+        and (producers or studio.get("isAnimationStudio") is not False)
     )
 
 
@@ -700,14 +851,15 @@ class AniListClient:
         data = await self.query(Q_MEDIA_BY_SEARCH, {"search": search}, ttl=3600)
         return self._require_media(data)
 
-    async def get_by_id(self, media_id: int) -> Json:
+    async def get_by_id(self, media_id: int, *, allow_adult: bool = False) -> Json:
+        """One anime in full. Adult-flagged ones count as not found unless `allow_adult`."""
         data = await self.query(Q_MEDIA_BY_ID, {"id": media_id}, ttl=3600)
-        return self._require_media(data)
+        return self._require_media(data, allow_adult=allow_adult)
 
     @staticmethod
-    def _require_media(data: Json) -> Json:
+    def _require_media(data: Json, *, allow_adult: bool = False) -> Json:
         media = data.get("Media")
-        if not media or media.get("isAdult"):
+        if not media or (media.get("isAdult") and not allow_adult):
             raise AniListNotFound("No matching anime")
         return media
 
@@ -769,13 +921,50 @@ class AniListClient:
                 return entries, False
         return entries, True
 
+    async def airing_for(
+        self, ids: list[int], start: int, end: int, *, max_pages: int = 4
+    ) -> tuple[list[Json], bool]:
+        """Episodes of the given shows that aired in (start, end) as unix seconds.
+
+        Returns (entries, was_cut_off). One request normally (50 episodes a page). Low priority, so
+        the background check never takes the budget the commands need; when the budget is short it
+        raises AniListRateLimited and the caller simply tries again next time.
+        """
+        wanted = sorted({i for i in ids if isinstance(i, int) and not isinstance(i, bool)})
+        if not wanted:
+            return [], False
+        entries: list[Json] = []
+        for page in range(1, max_pages + 1):
+            data = await self.query(
+                Q_AIRING_FOR,
+                # AniList's _greater / _lesser are exclusive, so widen the start by one second.
+                {"ids": wanted, "start": start - 1, "end": end, "page": page},
+                ttl=60,
+                low_priority=True,
+            )
+            block = data.get("Page") or {}
+            for item in block.get("airingSchedules") or []:
+                media = (item or {}).get("media")
+                if (
+                    isinstance(media, dict)
+                    and isinstance(item.get("episode"), int)
+                    and isinstance(item.get("airingAt"), int)
+                ):
+                    entries.append(item)
+            if not (block.get("pageInfo") or {}).get("hasNextPage"):
+                return entries, False
+        return entries, True
+
     async def season(self, season: str, year: int) -> list[Json]:
         """The shows of one season (up to 50, most popular first). Adult titles are left out."""
         data = await self.query(Q_SEASON, {"season": season, "year": year}, ttl=3600)
         return [m for m in _page_items(data, "media") if not m.get("isAdult")]
 
-    async def get_media_by_ids(self, ids: list[int]) -> dict[int, Json]:
-        """Up to 50 shows by id, as {id: media}. Unknown and adult-only ones are simply missing."""
+    async def get_media_by_ids(
+        self, ids: list[int], *, allow_adult: bool = False
+    ) -> dict[int, Json]:
+        """Up to 50 shows by id, as {id: media}. Unknown ones are simply missing, and so are
+        adult-flagged ones unless `allow_adult`."""
         wanted = sorted({i for i in ids if isinstance(i, int) and not isinstance(i, bool)})[:50]
         if not wanted:
             return {}
@@ -783,7 +972,7 @@ class AniListClient:
         return {
             m["id"]: m
             for m in _page_items(data, "media")
-            if isinstance(m.get("id"), int) and not m.get("isAdult")
+            if isinstance(m.get("id"), int) and (allow_adult or not m.get("isAdult"))
         }
 
     async def search_characters(self, search: str) -> list[Json]:
@@ -841,10 +1030,16 @@ class AniListClient:
         result.sort(key=lambda e: -(e["node"].get("favourites") or 0))  # stable: ties keep order
         return result
 
-    async def search_studios(self, search: str) -> list[Json]:
-        """Up to 25 animation studios matching a name, best match first."""
+    async def search_studios(self, search: str, *, producers: bool = False) -> list[Json]:
+        """Up to 25 studios matching a name, best match first.
+
+        Only animation studios, unless `producers` (/nsfw studio: companies such as Pink Pineapple
+        are often filed as producers on AniList but are what people look for).
+        """
         data = await self.query(Q_STUDIO_SEARCH, {"search": search}, ttl=3600)
-        return [s for s in _page_items(data, "studios") if _is_animation_studio(s)]
+        return [
+            s for s in _page_items(data, "studios") if _is_animation_studio(s, producers=producers)
+        ]
 
     async def popular_studios(self, page: int) -> tuple[list[Json], bool]:
         """One page (50 at most) of the most favourited animation studios, and whether more follow.
@@ -857,7 +1052,9 @@ class AniListClient:
         studios = [s for s in _page_items(data, "studios") if _is_animation_studio(s)]
         return studios, bool((block.get("pageInfo") or {}).get("hasNextPage"))
 
-    async def get_studio(self, studio_id: int, sort: str = "POPULARITY") -> Json:
+    async def get_studio(
+        self, studio_id: int, sort: str = "POPULARITY", *, adult: bool = False
+    ) -> Json:
         """A studio and the shows it is the main studio of, as `{"id", "name", "siteUrl",
         "favourites", "shows"}`.
 
@@ -866,31 +1063,46 @@ class AniListClient:
         is asked for them in that order and they are sorted again here, so the order never depends
         on how AniList treats shows with no score or no date. Raises AniListNotFound for a studio
         AniList does not know.
+
+        With `adult` it is the other way round (/nsfw studio): only adult-flagged and Ecchi shows
+        are kept, from ALL the studio's credits (main or not). They are read 25 at a time, in the
+        order `sort` names, until 25 fit or NSFW_STUDIO_PAGES pages are read.
         """
         order = STUDIO_SORTS.get(sort, STUDIO_SORTS["POPULARITY"])
-        data = await self.query(Q_STUDIO, {"id": studio_id, "sort": [order]}, ttl=3600)
-        studio = data.get("Studio")
-        if not isinstance(studio, dict) or not isinstance(studio.get("id"), int):
-            raise AniListNotFound("No matching studio")
-        nodes = (studio.get("media") or {}).get("nodes") or []
+        studio: Optional[Json] = None
         shows: list[Json] = []
         seen: set[int] = set()
-        for node in nodes:
-            if (
-                isinstance(node, dict)
-                and isinstance(node.get("id"), int)
-                and node["id"] not in seen
-                and not node.get("isAdult")
-                and node.get("format") in STUDIO_FORMATS
-            ):
-                seen.add(node["id"])
-                shows.append(node)
+        for page in range(1, (NSFW_STUDIO_PAGES if adult else 1) + 1):
+            variables: Json = {"id": studio_id, "sort": [order]}
+            if adult:
+                variables["page"] = page
+            data = await self.query(Q_STUDIO_NSFW if adult else Q_STUDIO, variables, ttl=3600)
+            found = data.get("Studio")
+            if not isinstance(found, dict) or not isinstance(found.get("id"), int):
+                raise AniListNotFound("No matching studio")
+            studio = found
+            block = found.get("media") or {}
+            for node in block.get("nodes") or []:
+                if (
+                    isinstance(node, dict)
+                    and isinstance(node.get("id"), int)
+                    and node["id"] not in seen
+                    and (is_nsfw_media(node) if adult else not node.get("isAdult"))
+                    and node.get("format") in STUDIO_FORMATS
+                ):
+                    seen.add(node["id"])
+                    shows.append(node)
+            more = (block.get("pageInfo") or {}).get("hasNextPage") is True
+            if not adult or not more or len(shows) >= 25:
+                break
+        if studio is None:  # cannot happen (the first page raises), kept for the type checker
+            raise AniListNotFound("No matching studio")
         return {
             "id": studio["id"],
             "name": studio.get("name") or "Unknown studio",
             "siteUrl": studio.get("siteUrl"),
             "favourites": studio.get("favourites"),
-            "shows": order_shows(shows, sort),
+            "shows": order_shows(shows, sort)[:25],
         }
 
     async def top(
@@ -924,6 +1136,91 @@ class AniListClient:
             and not m.get("isAdult")
         ]
         return order_top(shows, sort)[:TOP_SIZE]
+
+    async def nsfw_autocomplete(self, search: str) -> list[Json]:
+        """Up to 25 adult-flagged or Ecchi shows matching a title, best matches first.
+
+        Two requests (adult-flagged, then Ecchi), low priority like every suggestion box.
+        """
+        found: list[Json] = []
+        seen: set[int] = set()
+        for query in (Q_NSFW_SEARCH_ADULT, Q_NSFW_SEARCH_ECCHI):
+            data = await self.query(query, {"search": search}, ttl=600, low_priority=True)
+            for media in _page_items(data, "media"):
+                media_id = media.get("id")
+                if isinstance(media_id, int) and not isinstance(media_id, bool):
+                    if media_id not in seen:
+                        seen.add(media_id)
+                        found.append(media)
+        return found[:25]
+
+    async def nsfw_popular(self) -> list[Json]:
+        """The most popular adult-flagged shows and Ecchi shows (50 of each, as title, year and
+        id), for the suggestion box before anything is typed.
+
+        Two requests, low priority like every suggestion box, kept by the client for an hour.
+        """
+        found: list[Json] = []
+        seen: set[int] = set()
+        for query, adult in ((Q_NSFW_POPULAR_ADULT, True), (Q_NSFW_POPULAR_ECCHI, False)):
+            data = await self.query(query, {}, ttl=3600, low_priority=True)
+            for media in _page_items(data, "media"):
+                media_id = media.get("id")
+                if (
+                    isinstance(media_id, int)
+                    and not isinstance(media_id, bool)
+                    and media_id not in seen
+                    and bool(media.get("isAdult")) == adult
+                ):
+                    seen.add(media_id)
+                    found.append(media)
+        return found
+
+    async def nsfw_top(self, sort: str = "SCORE", content: str = "BOTH") -> list[Json]:
+        """The top 10 adult-flagged and/or Ecchi shows by SCORE, POPULARITY or TRENDING.
+
+        `content` is HENTAI, ECCHI or BOTH (an unknown word means BOTH). By score a show needs
+        NSFW_MIN_POPULARITY fans. With both kinds each is asked for its own top 10 and the two are
+        merged, so the result is the real top 10 of the two together.
+        """
+        sort = sort if sort in TOP_SORTS else "SCORE"
+        kinds = NSFW_KINDS if content not in NSFW_KINDS else (content,)
+        merged: list[Json] = []
+        seen: set[int] = set()
+        for kind in kinds:
+            variables: Json = {"sort": [TOP_SORTS[sort]]}
+            if kind == "ECCHI":
+                variables["genre"] = "Ecchi"
+            if sort == "SCORE":
+                variables["minPopularity"] = NSFW_MIN_POPULARITY
+            query = build_top_query(
+                genre=kind == "ECCHI",
+                format=False,
+                min_popularity="minPopularity" in variables,
+                adult=kind == "HENTAI",
+            )
+            data = await self.query(query, variables, ttl=3600)
+            for media in _page_items(data, "media"):
+                media_id = media.get("id")
+                if (
+                    isinstance(media_id, int)
+                    and not isinstance(media_id, bool)
+                    and media_id not in seen
+                    and bool(media.get("isAdult")) == (kind == "HENTAI")
+                ):
+                    seen.add(media_id)
+                    merged.append(media)
+        return order_top(merged, sort)[:TOP_SIZE]
+
+    async def nsfw_pick_at(self, kind: str, index: int) -> tuple[Optional[Json], int]:
+        """The show at place `index` (0 is the most popular) of one kind's pool, in full, and
+        the number of shows of that kind in all (0 if AniList did not say)."""
+        query = Q_NSFW_PICK_ECCHI if kind == "ECCHI" else Q_NSFW_PICK_ADULT
+        data = await self.query(query, {"page": max(0, index) + 1}, ttl=3600)
+        block = data.get("Page") or {}
+        total = (block.get("pageInfo") or {}).get("total")
+        items = [m for m in _page_items(data, "media") if isinstance(m.get("id"), int)]
+        return (items[0] if items else None), (total if isinstance(total, int) else 0)
 
     async def popular_characters(self, page: int) -> list[Json]:
         """One page (50 at most) of the most favourited characters. Adult-only ones are left out."""

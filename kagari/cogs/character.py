@@ -12,6 +12,7 @@ from discord.utils import escape_markdown
 
 from kagari.anilist import AniListError, AniListNotFound
 from kagari.catalog import normalize
+from kagari.cogs.lookup import MAX_CHOICES, search_choice
 from kagari.embeds import DEFAULT_COLOR, display_title
 from kagari.errors import describe_error
 from kagari.textutil import strip_markup, truncate
@@ -21,6 +22,7 @@ log = logging.getLogger(__name__)
 DESCRIPTION_LIMIT = 600  # characters of the character's bio shown on the card
 MENU_TIMEOUT = 600  # seconds; shorter than the 15 minutes Discord allows for editing the message
 MAX_MENU_OPTIONS = 25  # Discord's limit for one dropdown
+MIN_SUGGEST_CHARS = 2  # letters typed before the saved names are searched (see CharacterPool)
 VOICE_ACTORS_SHOWN = 2  # per language; a character can have many (young and adult versions, dubs)
 LANGUAGE_NAMES = {"JAPANESE": "Japanese", "ENGLISH": "English"}
 ROLE_LABELS = {
@@ -31,6 +33,7 @@ ROLE_LABELS = {
 
 Json = dict[str, Any]
 
+_ID_RE = re.compile(r"id:(\d{1,9})")  # what picking a suggestion puts in the box
 _IMAGE_SYNTAX_RE = re.compile(r"\b(?:img|webm|youtube)\d*\([^)]*\)", re.IGNORECASE)
 _LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _UNDERLINE_BOLD_RE = re.compile(r"__(.+?)__", re.DOTALL)
@@ -494,15 +497,26 @@ class CharacterCog(commands.Cog):
             return
         await interaction.response.defer()
 
-        matches = rank_matches(query, await self.bot.anilist.search_characters(query))
-        if not matches:
-            await self._say_not_found(interaction, query)
-            return
-        try:
-            character = await self.bot.anilist.get_character(matches[0]["id"])
-        except AniListNotFound:
-            await self._say_not_found(interaction, query)
-            return
+        picked = _ID_RE.fullmatch(query)
+        if picked:  # one of the suggestions: exactly that character, no search
+            matches: list[Json] = []
+            try:
+                character = await self.bot.anilist.get_character(int(picked.group(1)))
+            except AniListNotFound:
+                await interaction.followup.send(
+                    "I couldn't find that character any more. Try typing their name instead."
+                )
+                return
+        else:
+            matches = rank_matches(query, await self.bot.anilist.search_characters(query))
+            if not matches:
+                await self._say_not_found(interaction, query)
+                return
+            try:
+                character = await self.bot.anilist.get_character(matches[0]["id"])
+            except AniListNotFound:
+                await self._say_not_found(interaction, query)
+                return
 
         view = CharacterView(self.bot.anilist, interaction.user.id, matches, character)
         await view.load_voiced()
@@ -512,6 +526,32 @@ class CharacterCog(commands.Cog):
         sent = await interaction.followup.send(**kwargs)
         if view.has_menus:
             view.message = sent
+
+    def suggest(self, current: str) -> list[app_commands.Choice[str]]:
+        """Suggestions from the saved list of popular characters (no AniList request).
+
+        Before anything is typed: random popular characters, different every time. Then: names that
+        fit what was typed, and a plain search of the text for a character the list does not have.
+        """
+        text = current.strip()
+        pool = self.bot.characters
+        if not text:
+            picks = pool.popular_names(MAX_CHOICES)
+            return [app_commands.Choice(name=truncate(n, 100), value=f"id:{i}") for i, n in picks]
+        wanted = normalize(text)
+        if not wanted:  # only symbols: nothing can match
+            return [search_choice(text)]
+        picks = pool.search_names(text, MAX_CHOICES)
+        choices = [app_commands.Choice(name=truncate(n, 100), value=f"id:{i}") for i, n in picks]
+        if len(wanted) >= MIN_SUGGEST_CHARS and not any(normalize(n) == wanted for _, n in picks):
+            choices = choices[: MAX_CHOICES - 1] + [search_choice(text)]
+        return choices
+
+    @character.autocomplete("name")
+    async def character_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return self.suggest(current)
 
     @staticmethod
     async def _say_not_found(interaction: discord.Interaction, query: str) -> None:

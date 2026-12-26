@@ -35,6 +35,7 @@ RESUME_WINDOW = 86400  # an unfinished build is continued if it is under a day o
 SAVE_EVERY = 5  # pages
 RANDOM_READY_AT = 1000  # entries needed before /recommend picks from the catalog
 RECOMMEND_FORMATS = frozenset({"TV", "MOVIE", "OVA", "ONA"})
+POPULAR_POOL = 500  # an empty title box suggests random picks from this many of the most popular
 FUZZY_CUTOFF = 0.8  # how alike a typed word and a title word must be (0-1)
 SHORT_FUZZY_CUTOFF = 0.75  # a little looser up to 5 letters, where one slip costs more
 MIN_TOKEN_FOR_FUZZY = 3  # shorter words must match the start of a word exactly
@@ -402,6 +403,12 @@ class Catalog:
         return [self._entries[i] for i in sorted(candidates or ())[:limit]]
 
     # ---------------------------------------------------------------- random picks
+
+    def popular(self, count: int, *, among: int = POPULAR_POOL) -> list[Entry]:
+        """`count` different titles chosen at random from the `among` most popular ones (fewer if
+        the list is smaller). It is what a title box suggests before anything is typed."""
+        pool = self._entries[:among]
+        return self._rng.sample(pool, min(count, len(pool)))
 
     def matching(
         self,

@@ -74,7 +74,10 @@ class ProfileCog(commands.Cog):
                 log.warning("Could not read %s stats for %s: %s", game, user_id, exc)
                 failed.add(game)
         try:
-            items: Optional[list[WatchItem]] = await self.bot.watchlist.items(user_id)
+            # Adult entries (added from /nsfw) are never counted on a public card.
+            items: Optional[list[WatchItem]] = [
+                i for i in await self.bot.watchlist.items(user_id) if not i.adult
+            ]
         except BotUserError as exc:
             log.warning("Could not read the watchlist of %s: %s", user_id, exc)
             items = None

@@ -201,6 +201,8 @@ class StudioView(discord.ui.View):
     the controls.
     """
 
+    adult = False  # /nsfw studio's view asks for adult and Ecchi shows instead
+
     def __init__(self, cog: "StudioCog", owner_id: int, matches: list[Json], studio: Json):
         super().__init__(timeout=VIEW_TIMEOUT)
         self.cog = cog
@@ -247,6 +249,8 @@ class StudioView(discord.ui.View):
         if others:  # the dropdown holds 25 at most, so the most favourited come first
             self.add_item(MatchSelect(others[:MAX_MENU_OPTIONS]))
 
+    FACTS = "TV, TV Short, movies, OVA and ONA where it is the main studio."
+
     def content(self) -> str:
         studio = self.studio
         name = escape_markdown(truncate(studio["name"], 150))
@@ -257,7 +261,7 @@ class StudioView(discord.ui.View):
                 "-# Data from AniList."
             )
         by = SORT_PHRASES[self.sort]
-        facts = "TV, TV Short, movies, OVA and ONA where it is the main studio."
+        facts = self.FACTS
         favourites = studio.get("favourites")
         if isinstance(favourites, int) and favourites > 0:
             facts += f" ❤️ {favourites:,} favourites."
@@ -299,6 +303,8 @@ class StudioView(discord.ui.View):
     async def _load(self, interaction: discord.Interaction, studio_id: int, sort: str):
         """The studio in that order, or None (after telling the person) when AniList fails."""
         try:
+            if self.adult:
+                return await self.cog.bot.anilist.get_studio(studio_id, sort, adult=True)
             return await self.cog.bot.anilist.get_studio(studio_id, sort)
         except AniListError as exc:
             await interaction.followup.send(
