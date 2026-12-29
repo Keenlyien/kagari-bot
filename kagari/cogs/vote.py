@@ -1,7 +1,8 @@
 """/vote — a quick "what should we watch?" poll: one button per show, one changeable vote each.
 
-The box for the titles suggests shows (from the same title list as /anime) for the title being
-typed after the last comma; the text as typed is always offered too.
+The five title boxes (the first two required) each suggest shows (from the same title list as
+/anime) for their own title, leaving out the shows already typed in the other boxes. Text typed by
+hand is always accepted as it is.
 
 Nothing is saved: a vote lives in memory until it ends (End vote button or the timer, at most 24
 hours). If the bot restarts while a vote is open, its buttons stop working. The command does not
@@ -11,7 +12,7 @@ use AniList, so it costs nothing and has no rate limits.
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, Optional
 
 import discord
@@ -26,7 +27,7 @@ from kagari.textutil import truncate
 
 log = logging.getLogger(__name__)
 
-MIN_OPTIONS, MAX_OPTIONS = 2, 5  # five buttons fill one row; End vote gets the row below
+MIN_OPTIONS = 2
 MAX_NAME = 80  # Discord's limit for a button label is 80 characters
 LABEL_NAME = 60  # the name part of a button label; the vote count follows it
 DEFAULT_MINUTES, MAX_MINUTES = 60, 1440
@@ -34,8 +35,9 @@ BAR_WIDTH = 10
 CLOSED_COLOR = 0x57F287
 NO_MENTIONS = discord.AllowedMentions.none()
 
-MAX_CHOICE_VALUE = 100  # Discord's limit for the text an autocomplete choice puts in the box
-MAX_CHOICES = 25
+# five boxes because five buttons fill one row; End vote gets the row below
+TITLE_BOXES = ("title1", "title2", "title3", "title4", "title5")
+MAX_CHOICES = 25  # Discord's limit for the choices an autocomplete can offer
 
 ENDED = "This vote has already ended."
 ONLY_STARTER = "Only the person who started this vote can end it."
@@ -45,67 +47,51 @@ class VoteInputError(ValueError):
     """The typed list of shows can't be used. The message is meant to be shown as-is."""
 
 
-def parse_options(text: str) -> list[str]:
-    """Split "A, B, C" into 2-5 different names (case is ignored when comparing)."""
+def clean_titles(titles: Iterable[Optional[str]]) -> list[str]:
+    """The filled-in title boxes as 2-5 different names (case is ignored when comparing)."""
     names: list[str] = []
     seen: set[str] = set()
-    for part in text.split(","):
-        name = " ".join(part.split())
+    for title in titles:
+        name = " ".join((title or "").split())
         if name and name.casefold() not in seen:
             seen.add(name.casefold())
             names.append(name)
     if len(names) < MIN_OPTIONS:
         raise VoteInputError(
-            "I need at least two different shows, separated by commas. "
-            "For example: `/vote Frieren, Mushishi, Cowboy Bebop`"
-        )
-    if len(names) > MAX_OPTIONS:
-        raise VoteInputError(f"A vote can have at most {MAX_OPTIONS} shows.")
-    too_long = next((n for n in names if len(n) > MAX_NAME), None)
-    if too_long:
-        raise VoteInputError(
-            f"Each title can be at most {MAX_NAME} characters. "
-            f"“{truncate(too_long, 40)}” is {len(too_long)}."
+            "I need at least two different shows. "
+            "For example: `/vote title1: Frieren title2: Mushishi`"
         )
     return names
 
 
-def split_current(current: str) -> tuple[list[str], str]:
-    """The box's text as (titles already finished, the title being typed now)."""
-    head, comma, tail = current.rpartition(",")
-    typed = " ".join(tail.split())
-    if not comma:
-        return [], typed
-    previous = [" ".join(part.split()) for part in head.split(",")]
-    return [part for part in previous if part], typed
-
-
-def suggestion_choices(
-    previous: list[str], typed: str, found: list[tuple[str, Optional[int]]]
-) -> list[app_commands.Choice[str]]:
-    """What the box offers: the text as typed first, then matching titles.
-
-    Picking a choice puts the finished titles plus that choice in the box, so the rest of the list
-    is never lost. A choice that would not fit Discord's 100 characters, or a title too long for
-    a button, is left out; typing the list by hand always works.
-    """
-    prefix = "".join(f"{name}, " for name in previous)
-    taken = {name.casefold() for name in previous}
-    choices: list[app_commands.Choice[str]] = []
-
-    def add(label: str, title: str) -> None:
-        value = prefix + title
-        if len(value) <= MAX_CHOICE_VALUE and len(choices) < MAX_CHOICES:
-            choices.append(app_commands.Choice(name=truncate(label, 100), value=value))
-
-    if typed and len(typed) <= MAX_NAME:
-        add(f"✏️ Use “{truncate(typed, 80)}” as typed", typed)
-        taken.add(typed.casefold())
-    for title, year in found:
-        if len(title) > MAX_NAME or title.casefold() in taken:
+def other_titles(interaction: discord.Interaction) -> set[str]:
+    """What is typed in the title boxes other than the one being filled in (lower case)."""
+    data = interaction.data if isinstance(interaction.data, dict) else {}
+    taken: set[str] = set()
+    for option in data.get("options") or []:
+        if not isinstance(option, dict) or option.get("focused"):
             continue
-        taken.add(title.casefold())
-        add(f"{title} ({year})" if year else title, title)
+        value = option.get("value")
+        if option.get("name") in TITLE_BOXES and isinstance(value, str):
+            taken.add(" ".join(value.split()).casefold())
+    return taken
+
+
+def title_choices(titles: list[str], taken: set[str]) -> list[app_commands.Choice[str]]:
+    """The matching titles as choices, leaving out repeats and titles already in another box.
+
+    A choice's name and value are the same text, so the box shows what is sent. A title too long
+    for a button is left out; typing a title by hand always works.
+    """
+    seen = set(taken)
+    choices: list[app_commands.Choice[str]] = []
+    for title in titles:
+        if len(title) > MAX_NAME or title.casefold() in seen:
+            continue
+        seen.add(title.casefold())
+        choices.append(app_commands.Choice(name=title, value=title))
+        if len(choices) == MAX_CHOICES:
+            break
     return choices
 
 
@@ -343,18 +329,26 @@ class VoteCog(commands.Cog):
         description="Start a quick vote: what should we watch? One button per show",
     )
     @app_commands.describe(
-        shows="2 to 5 titles separated by commas, e.g. Frieren, Mushishi, Cowboy Bebop",
+        title1="First show (suggestions appear as you type)",
+        title2="Second show",
+        title3="Third show (optional)",
+        title4="Fourth show (optional)",
+        title5="Fifth show (optional)",
         minutes=f"Minutes the vote stays open (up to 24 h). Default {DEFAULT_MINUTES}",
     )
     @app_commands.checks.cooldown(1, 3.0, key=lambda i: i.user.id)
     async def vote(
         self,
         interaction: discord.Interaction,
-        shows: app_commands.Range[str, 1, 500],
+        title1: app_commands.Range[str, 1, MAX_NAME],
+        title2: app_commands.Range[str, 1, MAX_NAME],
+        title3: Optional[app_commands.Range[str, 1, MAX_NAME]] = None,
+        title4: Optional[app_commands.Range[str, 1, MAX_NAME]] = None,
+        title5: Optional[app_commands.Range[str, 1, MAX_NAME]] = None,
         minutes: Optional[app_commands.Range[int, 1, MAX_MINUTES]] = None,
     ):
         try:
-            names = parse_options(shows)
+            names = clean_titles([title1, title2, title3, title4, title5])
         except VoteInputError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
@@ -370,23 +364,23 @@ class VoteCog(commands.Cog):
         self.views.add(view)
         view.timer.add_done_callback(lambda _: self.views.discard(view))
 
-    @vote.autocomplete("shows")
-    async def shows_autocomplete(
+    @vote.autocomplete("title1")
+    @vote.autocomplete("title2")
+    @vote.autocomplete("title3")
+    @vote.autocomplete("title4")
+    @vote.autocomplete("title5")
+    async def title_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        """Title suggestions for the title being typed after the last comma."""
-        previous, typed = split_current(current)
+        """Title suggestions for the box being filled in, leaving out the other boxes' titles."""
+        typed = " ".join(current.split())
         minimum = MIN_AUTOCOMPLETE_DIGITS if normalize(typed).isdigit() else MIN_AUTOCOMPLETE_CHARS
-        if len(typed) < minimum or len(previous) >= MAX_OPTIONS:
+        if len(typed) < minimum:
             return []
         lookup = self.bot.get_cog("LookupCog")  # the title suggester lives in /anime's cog
         media = await lookup.find_media(typed) if lookup is not None else []
-        found = [
-            (display_title(m.get("title")), m.get("seasonYear"))
-            for m in media
-            if isinstance(m.get("id"), int)
-        ]
-        return suggestion_choices(previous, typed, found)
+        titles = [display_title(m.get("title")) for m in media if isinstance(m.get("id"), int)]
+        return title_choices(titles, other_titles(interaction))
 
 
 async def setup(bot: commands.Bot) -> None:
