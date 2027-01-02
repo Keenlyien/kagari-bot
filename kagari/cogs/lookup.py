@@ -46,6 +46,16 @@ async def resolve_media(anilist, text: str) -> dict[str, Any]:
     return await anilist.get_by_search(text)
 
 
+def too_short(text: str) -> bool:
+    """True while a typed text is too short to suggest anything.
+
+    Only numbers ("86") may start with 2 characters. Letters, or letters mixed with numbers,
+    still wait for 3. Every title box that suggests shows asks this one question.
+    """
+    minimum = MIN_AUTOCOMPLETE_DIGITS if normalize(text).isdigit() else MIN_AUTOCOMPLETE_CHARS
+    return len(text) < minimum
+
+
 def media_choice(media: dict[str, Any]) -> Optional[app_commands.Choice[str]]:
     """One suggestion for a show: its title and year, worth "id:123" (None without a usable id)."""
     media_id = media.get("id")
@@ -229,12 +239,8 @@ class LookupCog(commands.Cog):
         """Title suggestions for a box being typed in (also used by /watchlist add)."""
         text = current.strip()
         if not text:  # nothing typed yet: a few popular titles to pick from, different every time
-            shown = (media_choice(e.as_media()) for e in self.bot.catalog.popular(MAX_CHOICES))
-            return [choice for choice in shown if choice is not None]
-        # Only numbers ("86") may start with 2 characters. Letters, or letters mixed with
-        # numbers, still wait for 3.
-        minimum = MIN_AUTOCOMPLETE_DIGITS if normalize(text).isdigit() else MIN_AUTOCOMPLETE_CHARS
-        if len(text) < minimum:
+            return [c for c in map(media_choice, self.popular_media()) if c is not None]
+        if too_short(text):
             return []
         results = await self.find_media(text)
         choices = [choice for choice in map(media_choice, results) if choice is not None]
@@ -242,6 +248,13 @@ class LookupCog(commands.Cog):
             log.info("Autocomplete for %r found no matches", text)
             return [search_choice(text)]
         return choices
+
+    def popular_media(self) -> list[dict[str, Any]]:
+        """A few popular shows, different every time: what an empty title box suggests.
+
+        Used by every title box that suggests shows (also /vote's).
+        """
+        return [entry.as_media() for entry in self.bot.catalog.popular(MAX_CHOICES)]
 
     async def find_media(self, text: str) -> list[dict[str, Any]]:
         """Up to MAX_CHOICES anime matching a (non-empty, stripped) text, best first.

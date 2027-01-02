@@ -13,6 +13,7 @@ for a few minutes once a week), and one small JSON file.
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -39,6 +40,7 @@ POPULAR_POOL = 500  # an empty title box suggests random picks from this many of
 FUZZY_CUTOFF = 0.8  # how alike a typed word and a title word must be (0-1)
 SHORT_FUZZY_CUTOFF = 0.75  # a little looser up to 5 letters, where one slip costs more
 MIN_TOKEN_FOR_FUZZY = 3  # shorter words must match the start of a word exactly
+MIN_PARTIAL_WORDS = 3  # words of 3+ letters needed before "most of the words" is a good guess
 MAX_RATE_LIMIT_WAITS = 10
 UNAVAILABLE_RETRIES = 3
 UNAVAILABLE_WAIT = 30.0
@@ -363,7 +365,7 @@ class Catalog:
         if hits:
             hits.sort()
             return [self._entries[i] for _, i in hits[:limit]]
-        return self._fuzzy(tokens, limit)
+        return self._fuzzy(tokens, limit) or self._partial(tokens, limit)
 
     def _vocabulary(self) -> dict[str, list[int]]:
         if self._words is None:
@@ -401,6 +403,32 @@ class Catalog:
             if not candidates:
                 return []
         return [self._entries[i] for i in sorted(candidates or ())[:limit]]
+
+    def _partial(self, tokens: list[str], limit: int) -> list[Entry]:
+        """A long text that is not quite a title: the shows sharing most of its words.
+
+        "That time I got reincarnated as the 7th prince" is no title, yet it shares "reincarnated",
+        "the", "7th" and "prince" with one. Words of under 3 letters are ignored, a title needs at
+        least half of the remaining words (and 2), and a rare word counts for more than a common
+        one ("7th" over "the"). Only used when nothing matched better.
+        """
+        words = [t for t in dict.fromkeys(tokens) if len(t) >= MIN_TOKEN_FOR_FUZZY]
+        if len(words) < MIN_PARTIAL_WORDS:
+            return []
+        need = max(2, (len(words) + 1) // 2)
+        total = len(self._blobs)
+        matched = [0] * total
+        score = [0.0] * total
+        for word in words:
+            starts = ("|" + word, " " + word)
+            having = [i for i, blob in enumerate(self._blobs) if any(m in blob for m in starts)]
+            weight = math.log(total / len(having)) if having else 0.0
+            for i in having:
+                matched[i] += 1
+                score[i] += weight
+        best = [i for i in range(total) if matched[i] >= need]
+        best.sort(key=lambda i: (-score[i], i))
+        return [self._entries[i] for i in best[:limit]]
 
     # ---------------------------------------------------------------- random picks
 
