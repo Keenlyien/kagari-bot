@@ -5,8 +5,8 @@ The five title boxes (the first two required) each suggest shows (from the same 
 hand is always accepted as it is.
 
 Nothing is saved: a vote lives in memory until it ends (End vote button or the timer, at most 24
-hours). If the bot restarts while a vote is open, its buttons stop working. The command does not
-use AniList, so it costs nothing and has no rate limits.
+hours). If the bot restarts while a vote is open, its buttons stop working. Voting itself does not
+use AniList. Only when the vote ends is AniList asked, once per winning show, for the winner's card.
 """
 
 import asyncio
@@ -20,15 +20,16 @@ from discord import app_commands
 from discord.ext import commands
 from discord.utils import escape_markdown
 
+from kagari.anilist import AniListNotFound
 from kagari.catalog import normalize
-from kagari.cogs.lookup import MIN_AUTOCOMPLETE_CHARS, MIN_AUTOCOMPLETE_DIGITS
-from kagari.embeds import DEFAULT_COLOR, display_title
+from kagari.cogs.lookup import resolve_media, too_short
+from kagari.embeds import DEFAULT_COLOR, build_media_embed, display_title
 from kagari.textutil import truncate
 
 log = logging.getLogger(__name__)
 
 MIN_OPTIONS = 2
-MAX_NAME = 80  # Discord's limit for a button label is 80 characters
+MAX_NAME = 100  # Discord's limit for a suggestion's text; the buttons cut it shorter
 LABEL_NAME = 60  # the name part of a button label; the vote count follows it
 DEFAULT_MINUTES, MAX_MINUTES = 60, 1440
 BAR_WIDTH = 10
@@ -38,6 +39,8 @@ NO_MENTIONS = discord.AllowedMentions.none()
 # five boxes because five buttons fill one row; End vote gets the row below
 TITLE_BOXES = ("title1", "title2", "title3", "title4", "title5")
 MAX_CHOICES = 25  # Discord's limit for the choices an autocomplete can offer
+CARD_TIMEOUT = 8.0  # seconds to wait for the winner's card; the result is announced without it
+EMBEDS_TOTAL = 6000  # Discord's limit for the text of all embeds in one message
 
 ENDED = "This vote has already ended."
 ONLY_STARTER = "Only the person who started this vote can end it."
@@ -80,19 +83,32 @@ def other_titles(interaction: discord.Interaction) -> set[str]:
 def title_choices(titles: list[str], taken: set[str]) -> list[app_commands.Choice[str]]:
     """The matching titles as choices, leaving out repeats and titles already in another box.
 
-    A choice's name and value are the same text, so the box shows what is sent. A title too long
-    for a button is left out; typing a title by hand always works.
+    A choice's name and value are the same text, so the box shows what is sent. A title longer
+    than Discord allows is cut short with "…" instead of being left out.
     """
     seen = set(taken)
     choices: list[app_commands.Choice[str]] = []
     for title in titles:
-        if len(title) > MAX_NAME or title.casefold() in seen:
+        title = truncate(title, MAX_NAME)
+        if title.casefold() in seen:
             continue
         seen.add(title.casefold())
         choices.append(app_commands.Choice(name=title, value=title))
         if len(choices) == MAX_CHOICES:
             break
     return choices
+
+
+def fit_embeds(embeds: list[discord.Embed]) -> list[discord.Embed]:
+    """The first cards that together stay within Discord's limit for one message."""
+    kept: list[discord.Embed] = []
+    used = 0
+    for embed in embeds:
+        used += len(embed)
+        if used > EMBEDS_TOTAL:
+            break
+        kept.append(embed)
+    return kept
 
 
 def tally(names: list[str], votes: dict[int, int]) -> list[int]:
@@ -189,8 +205,10 @@ class VoteView(discord.ui.View):
         *,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        cards: Optional[Callable[[list[str]], Awaitable[list[discord.Embed]]]] = None,
     ):
         super().__init__(timeout=None)
+        self.cards = cards  # makes the anime cards of the winning show(s); None means no cards
         self.names = names
         self.owner_id = owner_id
         self.starter = starter
@@ -293,12 +311,51 @@ class VoteView(discord.ui.View):
             try:
                 if interaction is not None:
                     await interaction.response.edit_message(**final)
-                    await interaction.followup.send(text, allowed_mentions=NO_MENTIONS)
                 else:
                     await self._edit_posted(final)
-                    await self._announce(text)
             except discord.HTTPException as exc:
                 log.warning("Could not post the result of a vote: %s", exc)
+                return
+        # The final card is already up. The winner's card comes from AniList, so it is fetched
+        # outside the lock (a late button press just hears that the vote has ended).
+        cards = await self._winner_cards()
+        try:
+            if interaction is not None:
+                await self._post_result(interaction.followup.send, text, cards)
+            else:
+                await self._announce(text, cards)
+        except discord.HTTPException as exc:
+            log.warning("Could not post the result of a vote: %s", exc)
+
+    async def _winner_cards(self) -> list[discord.Embed]:
+        """An anime card for each winning show. Empty when nobody voted or no card can be had.
+
+        Never raises: the announcement matters more than the card.
+        """
+        winners = leaders(self.counts())
+        if self.cards is None or not winners:
+            return []
+        try:
+            embeds = await asyncio.wait_for(
+                self.cards([self.names[i] for i in winners]), CARD_TIMEOUT
+            )
+        except Exception as exc:
+            log.warning("Could not get the winner's card: %s: %s", type(exc).__name__, exc)
+            return []
+        return fit_embeds(embeds)
+
+    @staticmethod
+    async def _post_result(
+        send: Callable[..., Awaitable[Any]], text: str, cards: list[discord.Embed]
+    ):
+        """Send the announcement with the cards; if Discord refuses the cards, without them."""
+        if cards:
+            try:
+                await send(text, embeds=cards, allowed_mentions=NO_MENTIONS)
+                return
+            except discord.HTTPException as exc:
+                log.warning("Could not post the winner's card: %s", exc)
+        await send(text, allowed_mentions=NO_MENTIONS)
 
     async def _edit_posted(self, payload: dict[str, Any]) -> None:
         if self.message is None:
@@ -308,15 +365,48 @@ class VoteView(discord.ui.View):
         else:
             await self.message.edit(**payload)
 
-    async def _announce(self, text: str) -> None:
+    async def _announce(self, text: str, cards: list[discord.Embed]) -> None:
         if self.channel is not None:
-            await self.channel.send(text, allowed_mentions=NO_MENTIONS)
+            await self._post_result(self.channel.send, text, cards)
 
 
 class VoteCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.views: set[VoteView] = set()
+
+    async def find_show(self, name: str) -> Optional[dict[str, Any]]:
+        """The anime a vote title stands for, or None. Adult-only shows count as not found.
+
+        A title from the suggestions is found exactly in the bot's own title list. Anything else
+        (typed by hand, or cut short with "…") is searched on AniList, like /anime does.
+        """
+        query = name.removesuffix("…").strip()
+        if not query:
+            return None
+        wanted = normalize(query)
+        for entry in self.bot.catalog.search(query, limit=5):
+            titles = (entry.romaji, entry.english, *entry.synonyms)
+            if any(t and normalize(t) == wanted for t in titles):
+                query = f"id:{entry.id}"
+                break
+        try:
+            return await resolve_media(self.bot.anilist, query)
+        except AniListNotFound:
+            return None
+
+    async def winner_cards(self, names: list[str]) -> list[discord.Embed]:
+        """The /anime card (without buttons) of each named show. Unknown shows are skipped."""
+        found = await asyncio.gather(*(self.find_show(n) for n in names), return_exceptions=True)
+        cards: list[discord.Embed] = []
+        seen: set[int] = set()
+        for name, media in zip(names, found, strict=True):
+            if isinstance(media, BaseException):
+                log.warning("Could not look up %r for the winner's card: %s", name, media)
+            elif media and media.get("id") not in seen:
+                seen.add(media.get("id"))
+                cards.append(build_media_embed(media))
+        return cards
 
     async def cog_unload(self) -> None:
         for view in list(self.views):
@@ -357,6 +447,7 @@ class VoteCog(commands.Cog):
             interaction.user.id,
             interaction.user.display_name,
             minutes or DEFAULT_MINUTES,
+            cards=self.winner_cards,
         )
         await interaction.response.send_message(**view.payload(), allowed_mentions=NO_MENTIONS)
         message = await interaction.original_response()
@@ -374,11 +465,15 @@ class VoteCog(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         """Title suggestions for the box being filled in, leaving out the other boxes' titles."""
         typed = " ".join(current.split())
-        minimum = MIN_AUTOCOMPLETE_DIGITS if normalize(typed).isdigit() else MIN_AUTOCOMPLETE_CHARS
-        if len(typed) < minimum:
-            return []
         lookup = self.bot.get_cog("LookupCog")  # the title suggester lives in /anime's cog
-        media = await lookup.find_media(typed) if lookup is not None else []
+        if lookup is None:
+            return []
+        if not typed:  # nothing typed yet: popular shows to pick from, like every other title box
+            media = lookup.popular_media()
+        elif too_short(typed):
+            return []
+        else:
+            media = await lookup.find_media(typed)
         titles = [display_title(m.get("title")) for m in media if isinstance(m.get("id"), int)]
         return title_choices(titles, other_titles(interaction))
 
